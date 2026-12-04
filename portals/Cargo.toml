@@ -1,6 +1,6 @@
 [package]
 name = "portals"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -9,5 +9,5 @@ readme = "../README.md"
 description = "Portals in Rust: expose actions under a name, enter a name and call them, over any medium that carries frames"
 
 [dependencies]
-portals-sys = { version = "0.1.0", path = "../portals-sys" }
+portals-sys = { version = "0.1.1", path = "../portals-sys" }
 serde_json = "1"
