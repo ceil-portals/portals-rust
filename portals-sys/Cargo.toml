@@ -5,9 +5,19 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/ceil-portals/portals-rust"
-publish = false
 description = "The portals core in C, built into the crate with fixed limits, and the plain functions over it, for the portals crate"
 links = "portals"
+# What the crate holds: of the C library's repository, only the core's files that the build compiles.
+include = [
+  "/build.rs",
+  "/src/**",
+  "/README.md",
+  "/LICENSE",
+  "/portals-c/LICENSE",
+  "/portals-c/core/src/portals.c",
+  "/portals-c/core/src/cbor.c",
+  "/portals-c/core/src/portals.h",
+]
 
 [build-dependencies]
 cc = "1"

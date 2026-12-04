@@ -5,9 +5,9 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/ceil-portals/portals-rust"
-publish = false
+readme = "../README.md"
 description = "Portals in Rust: expose actions under a name, enter a name and call them, over any medium that carries frames"
 
 [dependencies]
-portals-sys = { path = "../portals-sys" }
+portals-sys = { version = "0.1.0", path = "../portals-sys" }
 serde_json = "1"

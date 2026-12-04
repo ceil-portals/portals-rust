@@ -9,7 +9,15 @@ Portals lets one program call the actions of another by name, over a pipe, a soc
 | [`portals`](portals) | The library: the portal, the ethers, the core made safe, values and errors |
 | [`portals-sys`](portals-sys) | Builds the portals core in C into the crate, and declares the plain functions over it for Rust. `portals` stands on it; a program needs nothing of it |
 
-It is not on crates.io. A program takes it by git:
+A program takes it from crates.io:
+
+```toml
+[dependencies]
+portals = "0.1"
+serde_json = "1"
+```
+
+or by git:
 
 ```toml
 [dependencies]
@@ -29,7 +37,7 @@ portals = { path = "../portals-rust/portals" }
 serde_json = "1"
 ```
 
-A value is a `serde_json::Value`, so a program takes `serde_json` too. The build compiles the portals core in C, which this repository holds as a git submodule in `portals-sys/portals-c`. For a dependency by git, cargo fetches the submodule by itself. A clone needs `--recurse-submodules`, or `git submodule update --init` afterwards. It needs Rust 1.95 or later, and a C compiler beside cargo. It needs no async runtime: one thread of the program's own turns a portal.
+A value is a `serde_json::Value`, so a program takes `serde_json` too. The build compiles the portals core in C, which this repository holds as a git submodule in `portals-sys/portals-c`. From crates.io, the core's files come inside the crate `portals-sys`. For a dependency by git, cargo fetches the submodule by itself. A clone needs `--recurse-submodules`, or `git submodule update --init` afterwards. It needs Rust 1.95 or later, and a C compiler beside cargo. It needs no async runtime: one thread of the program's own turns a portal.
 
 ## The smallest programs
 
