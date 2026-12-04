@@ -1,0 +1,462 @@
+// Copyright (c) 2026 ceil.dev
+// SPDX-License-Identifier: MIT
+
+//! The three ready ethers driven by hand, with `send` and `poll`, and a core
+//! on one where a real host is needed. Every wait has a time limit.
+
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use portals::{
+    Arrived, Core, Ether, Event, LocalEther, ProgramEther, StreamEther, pack, read_frame,
+    write_frame,
+};
+use serde_json::json;
+
+/// The longest a test waits for anything.
+const LIMIT: Duration = Duration::from_secs(5);
+/// How long a test looks to see that nothing arrives.
+const AWHILE: Duration = Duration::from_millis(50);
+/// How long a program is given to end once its input is over.
+const GRACE: Duration = Duration::from_millis(500);
+/// Set for the run of these tests that the test of standard error starts as
+/// its child.
+const CHILD: &str = "PORTALS_TEST_CHILD";
+
+/// A stream ether over one of two joined streams, and the other, which a
+/// read waits on for five seconds at most.
+fn joined() -> (StreamEther, UnixStream) {
+    let (near, far) = UnixStream::pair().unwrap();
+    far.set_read_timeout(Some(LIMIT)).unwrap();
+    (StreamEther::new(near.try_clone().unwrap(), near), far)
+}
+
+/// Carries a frame each way over an ether that took a socket whole, vouching
+/// for 501, and drops it: `far`, the socket's other end, then reads the end
+/// of the stream before its read gives up.
+fn both_ways_then_dropped(ether: StreamEther, mut far: impl Read + Write) {
+    let mut ether = ether.who(501);
+    write_frame(&mut far, b"in").unwrap();
+    assert_eq!(
+        ether.poll(LIMIT),
+        Arrived::Frame {
+            link: StreamEther::LINK,
+            who: 501,
+            frame: b"in".to_vec(),
+        }
+    );
+    ether.send(StreamEther::LINK, b"out");
+    assert_eq!(read_frame(&mut far).unwrap(), Some(b"out".to_vec()));
+    drop(ether);
+    assert_eq!(read_frame(&mut far).unwrap(), None);
+}
+
+/// The example `name`, which cargo builds beside the tests.
+fn example(name: &str) -> PathBuf {
+    let tests = std::env::current_exe().unwrap();
+    let built = tests.parent().unwrap().parent().unwrap();
+    let example = built.join("examples").join(name);
+    assert!(
+        example.exists(),
+        "{}: build the examples",
+        example.display()
+    );
+    example
+}
+
+/// Turns a core on an ether until the core is told something, and answers
+/// that.
+fn told(core: &mut Core, ether: &mut impl Ether) -> Vec<Event> {
+    let until = Instant::now() + LIMIT;
+    while Instant::now() < until {
+        core.flush();
+        for (link, frame) in core.sent() {
+            ether.send(link, &frame);
+        }
+        match ether.poll(until.saturating_duration_since(Instant::now())) {
+            Arrived::Frame { link, who, frame } => {
+                let events = core.arrive(link, who, &frame);
+                if !events.is_empty() {
+                    return events;
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    panic!("the core was told nothing in {LIMIT:?}");
+}
+
+/// Whether the process `pid` is there.
+fn runs(pid: u32) -> bool {
+    let asked = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status();
+    asked.unwrap().success()
+}
+
+/// Ends the process it holds when its test fails, so that no program a test
+/// started outlives it.
+struct Ends(u32);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let _ = Command::new("kill")
+                .args(["-9", &self.0.to_string()])
+                .status();
+        }
+    }
+}
+
+#[test]
+fn a_stream_carries_frames_both_ways() {
+    let (ether, mut far) = joined();
+    let mut ether = ether.who(501);
+    write_frame(&mut far, b"in").unwrap();
+    assert_eq!(
+        ether.poll(LIMIT),
+        Arrived::Frame {
+            link: StreamEther::LINK,
+            who: 501,
+            frame: b"in".to_vec(),
+        }
+    );
+    ether.send(StreamEther::LINK, b"out");
+    assert_eq!(read_frame(&mut far).unwrap(), Some(b"out".to_vec()));
+    // A frame too long for its length in two bytes is lost, and nothing of
+    // it is written.
+    ether.send(StreamEther::LINK, &[0; 0x1_0000]);
+    ether.send(StreamEther::LINK, b"after");
+    assert_eq!(read_frame(&mut far).unwrap(), Some(b"after".to_vec()));
+    assert_eq!(ether.poll(AWHILE), Arrived::Nothing);
+}
+
+#[test]
+fn a_frame_that_arrives_in_pieces_is_handed_over_whole() {
+    let (mut ether, mut far) = joined();
+    for piece in [&b"\x00"[..], b"\x05he"] {
+        far.write_all(piece).unwrap();
+        assert_eq!(ether.poll(AWHILE), Arrived::Nothing);
+    }
+    far.write_all(b"llo").unwrap();
+    assert_eq!(
+        ether.poll(LIMIT),
+        Arrived::Frame {
+            link: StreamEther::LINK,
+            who: 0,
+            frame: b"hello".to_vec(),
+        }
+    );
+}
+
+#[test]
+fn a_frame_of_no_bytes_is_passed_over() {
+    let (mut ether, mut far) = joined();
+    write_frame(&mut far, b"").unwrap();
+    write_frame(&mut far, b"next").unwrap();
+    assert_eq!(
+        ether.poll(LIMIT),
+        Arrived::Frame {
+            link: StreamEther::LINK,
+            who: 0,
+            frame: b"next".to_vec(),
+        }
+    );
+}
+
+#[test]
+fn a_stream_that_closes_ends_its_link_once_and_then_is_over() {
+    let (mut ether, mut far) = joined();
+    // What was half read is dropped.
+    far.write_all(b"\x00\x09half").unwrap();
+    drop(far);
+    assert_eq!(
+        ether.poll(LIMIT),
+        Arrived::Ended {
+            link: StreamEther::LINK,
+            why: "the stream closed".into(),
+        }
+    );
+    assert_eq!(ether.poll(LIMIT), Arrived::Over);
+    assert_eq!(ether.poll(LIMIT), Arrived::Over);
+    ether.send(StreamEther::LINK, b"to nobody");
+}
+
+#[test]
+fn a_unix_socket_taken_whole_carries_frames_both_ways_and_is_shut_down_when_its_ether_is_dropped() {
+    let (near, far) = UnixStream::pair().unwrap();
+    far.set_read_timeout(Some(LIMIT)).unwrap();
+    both_ways_then_dropped(StreamEther::try_from(near).unwrap(), far);
+}
+
+#[test]
+fn a_tcp_socket_taken_whole_carries_frames_both_ways_and_is_shut_down_when_its_ether_is_dropped() {
+    // One connection, on this machine alone.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = TcpStream::connect_timeout(&listener.local_addr().unwrap(), LIMIT).unwrap();
+    // The connection is made, so `accept` waits for nothing.
+    let (far, _) = listener.accept().unwrap();
+    drop(listener);
+    far.set_read_timeout(Some(LIMIT)).unwrap();
+    both_ways_then_dropped(StreamEther::try_from(near).unwrap(), far);
+}
+
+#[test]
+fn a_program_started_from_the_example_expose_is_entered_and_called_through_a_core() {
+    let mut ether = ProgramEther::start(Command::new(example("expose"))).unwrap();
+    let mut core = Core::new().unwrap();
+    let greeter = core.enter("greeter", StreamEther::LINK).unwrap();
+    assert_eq!(
+        told(&mut core, &mut ether),
+        [Event::Open {
+            connection: greeter,
+            name: "greeter".into(),
+            who: 0,
+        }]
+    );
+    let index = core.call(greeter, "hello", None).unwrap();
+    assert_eq!(
+        told(&mut core, &mut ether),
+        [Event::Reply {
+            connection: greeter,
+            index,
+            answer: Ok(Some(pack(&json!("hello")))),
+        }]
+    );
+    core.leave(greeter);
+    for (link, frame) in core.sent() {
+        ether.send(link, &frame);
+    }
+    // Its input ends with the ether, and it ends with its input.
+    let dropped = Instant::now();
+    drop(ether);
+    assert!(dropped.elapsed() < GRACE, "{:?}", dropped.elapsed());
+}
+
+#[test]
+fn a_program_that_ends_by_itself_ends_the_link_with_the_last_line_it_wrote_to_standard_error() {
+    let mut says = Command::new("/bin/sh");
+    says.args([
+        "-c",
+        "echo 'first words' >&2; echo ' no greeter here ' >&2; echo >&2",
+    ]);
+    let mut ether = ProgramEther::start(says).unwrap();
+    assert_eq!(
+        ether.poll(LIMIT),
+        Arrived::Ended {
+            link: StreamEther::LINK,
+            why: "no greeter here".into(),
+        }
+    );
+    assert_eq!(ether.poll(LIMIT), Arrived::Over);
+    assert_eq!(ether.poll(LIMIT), Arrived::Over);
+
+    let mut silent = Command::new("/bin/sh");
+    silent.args(["-c", "exit 3"]);
+    let mut ether = ProgramEther::start(silent).unwrap();
+    assert_eq!(
+        ether.poll(LIMIT),
+        Arrived::Ended {
+            link: StreamEther::LINK,
+            why: "the program went away".into(),
+        }
+    );
+    assert_eq!(ether.poll(LIMIT), Arrived::Over);
+}
+
+#[test]
+fn each_line_a_started_program_writes_on_its_standard_error_reaches_this_programs_in_order() {
+    if std::env::var_os(CHILD).is_some() {
+        // A line, a blank one, and one with spaces around it and no newline:
+        // the link ends with the last.
+        let mut says = Command::new("/bin/sh");
+        says.args(["-c", r"printf 'first words\n\n  last words  ' >&2"]);
+        let mut ether = ProgramEther::start(says).unwrap();
+        assert_eq!(
+            ether.poll(LIMIT),
+            Arrived::Ended {
+                link: StreamEther::LINK,
+                why: "last words".into(),
+            }
+        );
+        assert_eq!(ether.poll(LIMIT), Arrived::Over);
+        return;
+    }
+    // A test cannot read its own standard error, so this one runs again,
+    // alone, in a child whose standard error, with what fails there, goes to
+    // a file.
+    let errors = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ether-standard-error");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "each_line_a_started_program_writes_on_its_standard_error_reaches_this_programs_in_order",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdout(Stdio::null())
+        .stderr(File::create(&errors).unwrap())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + LIMIT;
+    while child.try_wait().unwrap().is_none() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(10));
+    }
+    // A child that has not ended by now is ended, and either way it is reaped
+    // before anything is asserted.
+    let _ = child.kill();
+    let ended = child.wait().unwrap();
+    let written = fs::read_to_string(&errors).unwrap();
+    assert!(ended.success(), "{ended}: {written}");
+    assert!(
+        written.contains("first words\n\n  last words  \n"),
+        "{written:?}"
+    );
+}
+
+#[test]
+fn a_program_that_cannot_be_started_is_the_error() {
+    let Err(refused) = ProgramEther::start(Command::new("/no/such/program")) else {
+        panic!("started");
+    };
+    assert_eq!(refused.kind(), ErrorKind::NotFound);
+}
+
+#[test]
+fn a_program_that_does_not_end_when_its_input_ends_is_gone_half_a_second_after_the_ether_is_dropped()
+ {
+    // It says its process id in a frame of ten digits, then sleeps, and never
+    // reads its input.
+    let mut sleeper = Command::new("/bin/sh");
+    sleeper.args(["-c", r"printf '\000\012%010d' $$; exec sleep 10"]);
+    let mut ether = ProgramEther::start(sleeper).unwrap();
+    let Arrived::Frame { frame: digits, .. } = ether.poll(LIMIT) else {
+        panic!("no process id");
+    };
+    let pid: u32 = String::from_utf8(digits).unwrap().parse().unwrap();
+    let _ends = Ends(pid);
+    assert!(runs(pid));
+    let dropped = Instant::now();
+    drop(ether);
+    let took = dropped.elapsed();
+    assert!(!runs(pid), "{pid} still runs");
+    assert!((GRACE..GRACE * 3).contains(&took), "{took:?}");
+}
+
+#[test]
+fn the_local_ether_carries_frames_both_ways_each_peer_on_a_link_of_its_own() {
+    let mut first = LocalEther::new();
+    let (mut alice, mut bob) = (first.peer(501), first.peer(502));
+    bob.send(1, b"from bob");
+    alice.send(1, b"from alice");
+    assert_eq!(
+        first.poll(LIMIT),
+        Arrived::Frame {
+            link: 2,
+            who: 502,
+            frame: b"from bob".to_vec(),
+        }
+    );
+    assert_eq!(
+        first.poll(LIMIT),
+        Arrived::Frame {
+            link: 1,
+            who: 501,
+            frame: b"from alice".to_vec(),
+        }
+    );
+    first.send(2, b"to bob");
+    first.send(3, b"to no link");
+    assert_eq!(
+        bob.poll(LIMIT),
+        Arrived::Frame {
+            link: 1,
+            who: 0,
+            frame: b"to bob".to_vec(),
+        }
+    );
+    assert_eq!(alice.poll(AWHILE), Arrived::Nothing);
+    assert_eq!(bob.poll(AWHILE), Arrived::Nothing);
+    assert_eq!(first.poll(AWHILE), Arrived::Nothing);
+    // A peer's own peer is on its second link.
+    let mut cleo = alice.peer(503);
+    cleo.send(1, b"from cleo");
+    assert_eq!(
+        alice.poll(LIMIT),
+        Arrived::Frame {
+            link: 2,
+            who: 503,
+            frame: b"from cleo".to_vec(),
+        }
+    );
+}
+
+#[test]
+fn an_end_dropped_ends_its_link_once_and_the_first_end_is_over_once_every_peer_is_gone() {
+    let mut first = LocalEther::new();
+    // With no peer yet it is not over: it waits.
+    assert_eq!(first.poll(AWHILE), Arrived::Nothing);
+    let (mut alice, bob) = (first.peer(501), first.peer(502));
+    alice.send(1, b"last words");
+    drop(alice);
+    // Nothing is lost: what it sent arrives before its link ends.
+    assert_eq!(
+        first.poll(LIMIT),
+        Arrived::Frame {
+            link: 1,
+            who: 501,
+            frame: b"last words".to_vec(),
+        }
+    );
+    let gone = |link| Arrived::Ended {
+        link,
+        why: "the other end went away".into(),
+    };
+    assert_eq!(first.poll(LIMIT), gone(1));
+    assert_eq!(first.poll(AWHILE), Arrived::Nothing);
+    first.send(1, b"to nobody");
+    drop(bob);
+    assert_eq!(first.poll(LIMIT), gone(2));
+    assert_eq!(first.poll(LIMIT), Arrived::Over);
+    assert_eq!(first.poll(LIMIT), Arrived::Over);
+}
+
+#[test]
+fn a_peer_is_over_once_the_first_end_is_gone() {
+    let mut first = LocalEther::new();
+    let mut peer = first.peer(501);
+    first.send(1, b"goodbye");
+    drop(first);
+    assert_eq!(
+        peer.poll(LIMIT),
+        Arrived::Frame {
+            link: 1,
+            who: 0,
+            frame: b"goodbye".to_vec(),
+        }
+    );
+    assert_eq!(
+        peer.poll(LIMIT),
+        Arrived::Ended {
+            link: 1,
+            why: "the other end went away".into(),
+        }
+    );
+    assert_eq!(peer.poll(LIMIT), Arrived::Over);
+    assert_eq!(peer.poll(LIMIT), Arrived::Over);
+    peer.send(1, b"to nobody");
+}
+
+#[test]
+fn every_ready_ether_can_go_to_another_thread() {
+    fn movable<E: Ether + Send>() {}
+    movable::<StreamEther>();
+    movable::<ProgramEther>();
+    movable::<LocalEther>();
+}

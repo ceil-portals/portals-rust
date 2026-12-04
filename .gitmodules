@@ -1,0 +1,3 @@
+[submodule "portals-sys/portals-c"]
+	path = portals-sys/portals-c
+	url = https://github.com/ceil-portals/portals-c.git
