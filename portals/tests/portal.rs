@@ -115,17 +115,17 @@ fn greeter() -> Exposing {
         .action("hello", |_, _| Ok(Some(json!("hello"))))
 }
 
-/// The example `name`, which cargo builds beside the tests.
+/// The example `name`, which cargo builds into a folder `examples`. Where
+/// that folder is from the tests depends on cargo's version, so every folder
+/// above the tests is tried, the nearest first.
 fn example(name: &str) -> PathBuf {
     let tests = std::env::current_exe().unwrap();
-    let built = tests.parent().unwrap().parent().unwrap();
-    let example = built.join("examples").join(name);
-    assert!(
-        example.exists(),
-        "{}: build the examples",
-        example.display()
-    );
-    example
+    tests
+        .ancestors()
+        .skip(1)
+        .map(|folder| folder.join("examples").join(name))
+        .find(|example| example.is_file())
+        .unwrap_or_else(|| panic!("{name}, above {}: build the examples", tests.display()))
 }
 
 #[test]

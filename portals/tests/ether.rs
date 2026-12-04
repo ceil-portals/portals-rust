@@ -57,17 +57,17 @@ fn both_ways_then_dropped(ether: StreamEther, mut far: impl Read + Write) {
     assert_eq!(read_frame(&mut far).unwrap(), None);
 }
 
-/// The example `name`, which cargo builds beside the tests.
+/// The example `name`, which cargo builds into a folder `examples`. Where
+/// that folder is from the tests depends on cargo's version, so every folder
+/// above the tests is tried, the nearest first.
 fn example(name: &str) -> PathBuf {
     let tests = std::env::current_exe().unwrap();
-    let built = tests.parent().unwrap().parent().unwrap();
-    let example = built.join("examples").join(name);
-    assert!(
-        example.exists(),
-        "{}: build the examples",
-        example.display()
-    );
-    example
+    tests
+        .ancestors()
+        .skip(1)
+        .map(|folder| folder.join("examples").join(name))
+        .find(|example| example.is_file())
+        .unwrap_or_else(|| panic!("{name}, above {}: build the examples", tests.display()))
 }
 
 /// Turns a core on an ether until the core is told something, and answers
