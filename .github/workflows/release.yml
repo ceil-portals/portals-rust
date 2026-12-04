@@ -1,0 +1,78 @@
+# Publishes both crates to crates.io when a version tag is pushed, and makes the GitHub release.
+#
+# To release:
+#   1. Set the new version in portals-sys/Cargo.toml and in portals/Cargo.toml: the two go out together, at one
+#      version. Set it too where `portals` names `portals-sys`, and let cargo write Cargo.lock again.
+#   2. Merge it to main, and wait for CI.
+#   3. git tag -a v0.2.0 -m 0.2.0 && git push origin v0.2.0
+#
+# The tag is the version with a v before it: a tag that is not the version of both crates stops the run. The tests
+# run first. Then each crate that is not on crates.io at that version is published, `portals-sys` first, so a run
+# that failed halfway can be run again.
+#
+# No token is stored. crates.io takes the crates by trusted publishing: each crate names this repository and this
+# file as its trusted publisher. That is set once for each crate, on crates.io under the crate's Settings, Trusted
+# Publishing: owner `ceil-portals`, repository `portals-rust`, workflow `release.yml`, no environment. Renaming this
+# file breaks it.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # crates.io trusted publishing
+      contents: write # the GitHub release
+    steps:
+      # The portals core in C is a git submodule, and goes into `portals-sys`.
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: The tag is the version of both crates
+        run: |
+          cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | "\(.name) \(.version)"' |
+            while read -r name version; do
+              if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+                echo "::error::$name is at $version, and the tag is $GITHUB_REF_NAME"
+                exit 1
+              fi
+            done
+
+      - run: cargo test --workspace --locked
+
+      # A token for this run alone, which the action takes back when the job ends.
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+
+      # `portals-sys` first: `portals` names it, and cargo waits until crates.io has it.
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for crate in portals-sys portals; do
+            if curl --fail --silent --output /dev/null --user-agent "portals-rust release" \
+              "https://crates.io/api/v1/crates/$crate/$version"; then
+              echo "$crate $version is on crates.io already"
+              continue
+            fi
+            cargo publish --package "$crate" --locked
+          done
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "${GITHUB_REF_NAME#v}" --generate-notes

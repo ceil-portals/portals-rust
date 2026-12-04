@@ -1,0 +1,27 @@
+# The tests of both crates, on every push to main and on every pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      # The portals core in C is a git submodule.
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --workspace --locked
+      # What a release uploads: each crate packed, and built from its own tarball, and nothing sent.
+      - run: cargo package --workspace --locked
