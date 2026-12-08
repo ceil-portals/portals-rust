@@ -1,14 +1,14 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! **What carries the frames of a portal over a medium.**
+//! The ethers, which carry the frames of a portal over a medium.
 //!
-//! An ether sends a frame on a link and answers what arrived: [`Ether`].
-//! Three are ready: [`StreamEther`], over a stream of bytes such as a pipe, a
-//! serial port or a socket; [`ProgramEther`], over a program this side
-//! starts; and [`LocalEther`], a medium in memory. One thread drives an
-//! ether, calling its `poll` and its `send`; what an ether waits on besides,
-//! it waits on in a thread of its own.
+//! An ether sends a frame on a link and returns what arrived: see [`Ether`].
+//! Three are built in: [`StreamEther`], over a byte stream such as a pipe, a
+//! serial port or a socket; [`ProgramEther`], over a child process that this
+//! side starts; and [`LocalEther`], a medium in memory. One thread drives an
+//! ether, calling its `poll` and its `send`; anything else that an ether waits
+//! on, it waits on in a separate thread.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -22,73 +22,80 @@ use std::time::{Duration, Instant};
 
 use crate::frame::{read_frame, write_frame};
 
-/// **An ether carries the frames of a portal over a medium.**
+/// An ether carries the frames of a portal over a medium.
 ///
-/// What an ether promises: a frame arrives whole or not at all; [`send`] has
-/// sent the frame, or copied it, before it returns; [`poll`] answers within
-/// about `wait`. A link that ended is said once. After [`Arrived::Over`]
-/// every `poll` answers `Over`.
+/// An ether guarantees that a frame arrives whole or not at all, that
+/// [`send`] has sent the frame, or copied it, before it returns, and that
+/// [`poll`] returns within about `wait`. A link that ended is reported once.
+/// After [`Arrived::Over`], every `poll` returns `Over`.
 ///
 /// [`send`]: Ether::send
 /// [`poll`]: Ether::poll
 pub trait Ether {
-    /// Carries one frame out on a link. A frame it cannot send is lost.
+    /// Sends one frame on a link. A frame it cannot send is lost.
     fn send(&mut self, link: u32, frame: &[u8]);
-    /// Looks at the medium, waiting at most `wait`, and answers what arrived.
+    /// Checks the medium, waiting at most `wait`, and returns what arrived.
     fn poll(&mut self, wait: Duration) -> Arrived;
 }
 
-/// What a look at the medium came to.
+/// The result of polling the medium.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Arrived {
     /// Nothing arrived in that time.
     Nothing,
-    /// A whole frame arrived on a link, from who the medium vouches for (0: nobody).
+    /// A whole frame arrived on a link. `who` is the sender's identity, as
+    /// reported by the ether, or 0 if it identifies nobody.
     Frame { link: u32, who: u32, frame: Vec<u8> },
-    /// A link is over, and why, in plain words.
+    /// A link has ended, with a human-readable reason.
     Ended { link: u32, why: String },
-    /// The medium is over: nothing arrives any more.
+    /// The medium has closed: nothing more arrives.
     Over,
 }
 
-/// **An ether over a stream of bytes** that carries frames for this end
-/// alone, such as a pipe, a serial port or a socket. A frame goes behind its
-/// length in two bytes, high byte first, as [`write_frame`] writes it. The
-/// stream is one link, [`StreamEther::LINK`], and every frame is sent on it.
+/// An ether over a byte stream that carries frames for this end only, such
+/// as a pipe, a serial port or a socket.
 ///
-/// A frame of no bytes that arrives is passed over, and a frame of more than
-/// 65,535 bytes is not sent. When the stream closes, what was half read is
+/// Each frame is prefixed with its length as a 2-byte big-endian integer, as
+/// [`write_frame`] writes it. The stream is a single link,
+/// [`StreamEther::LINK`], and every frame is sent on it.
+///
+/// An empty frame that arrives is skipped, and a frame of more than 65,535
+/// bytes is not sent. When the stream closes, a partially read frame is
 /// dropped, the link ends with `the stream closed`, and then the medium is
-/// over. A thread of the ether's own reads the frames, so that `poll` waits
-/// with a time limit, and it ends when the stream does.
+/// closed. A separate thread owned by the ether reads the frames, so that
+/// `poll` can wait with a time limit, and the thread exits when the stream
+/// ends.
 ///
-/// A socket, a [`TcpStream`] or a [`UnixStream`], is taken whole with
-/// `StreamEther::try_from(socket)`, whose error is that of a handle of the
-/// socket that could not be made. When that ether is dropped, the socket is
-/// shut down both ways: the other side sees the stream close at once, and the
-/// reading thread ends.
+/// `StreamEther::try_from(socket)` takes ownership of a socket, a
+/// [`TcpStream`] or a [`UnixStream`], and returns the error if a handle to
+/// the socket cannot be created. When that ether is dropped, the socket is
+/// shut down in both directions: the other side sees the stream close
+/// immediately, and the reading thread exits.
 pub struct StreamEther {
-    /// Where the frames leave.
+    /// Where the outgoing frames are written.
     write: Box<dyn Write + Send>,
-    /// What the reading thread hands over: each frame, then why the stream
-    /// ended.
+    /// What the reading thread passes on: each frame, then the reason the
+    /// stream ended.
     heard: Receiver<Result<Vec<u8>, String>>,
-    /// Who the stream vouches for, or 0.
+    /// The sender's identity that this ether reports for every frame, or 0.
     who: u32,
-    /// Shuts the socket down both ways, for an ether that took one whole.
+    /// Shuts the socket down in both directions, for an ether that owns a
+    /// socket.
     shut: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl StreamEther {
-    /// Its one link: 1.
+    /// Its only link: 1.
     pub const LINK: u32 = 1;
 
-    /// An ether that reads the frames off `read` and writes them to `write`.
-    /// `who` is 0 unless [`StreamEther::who`] says otherwise.
+    /// Creates an ether that reads frames from `read` and writes them to
+    /// `write`.
     ///
-    /// Made from two handles of one socket, it does not close the socket when
-    /// it is dropped, because its reading thread holds a handle: a socket is
-    /// taken whole with `try_from`.
+    /// `who` is 0 unless set with [`StreamEther::who`].
+    ///
+    /// An ether created from two handles of the same socket does not close the
+    /// socket when it is dropped, because its reading thread holds a handle:
+    /// `try_from` takes ownership of the whole socket instead.
     pub fn new(
         read: impl Read + Send + 'static,
         write: impl Write + Send + 'static,
@@ -102,14 +109,14 @@ impl StreamEther {
         }
     }
 
-    /// The ether over this program's standard input and output, which then
-    /// carries nothing else.
+    /// Creates the ether over this program's standard input and output, which
+    /// must then carry nothing else.
     pub fn stdio() -> StreamEther {
         StreamEther::new(io::stdin(), io::stdout())
     }
 
-    /// The same ether, vouching for `who`: every frame that arrives is from
-    /// it.
+    /// Returns the same ether, which reports `who` as the sender's identity
+    /// for every frame that arrives.
     pub fn who(mut self, who: u32) -> StreamEther {
         self.who = who;
         self
@@ -161,10 +168,10 @@ impl TryFrom<UnixStream> for StreamEther {
     }
 }
 
-/// The ether over a socket taken whole: it reads the frames off one handle of
-/// `socket` and writes them to another, and keeps a third, which `shutdown`
-/// shuts down both ways once the ether is dropped. The error: a handle that
-/// could not be made.
+/// Creates the ether over a socket that it owns: it reads frames from one
+/// handle of `socket`, writes them to another, and keeps a third, which
+/// `shutdown` shuts down in both directions once the ether is dropped. Returns
+/// the error if a handle cannot be created.
 fn taken_whole<S: Read + Write + Send + 'static>(
     socket: S,
     clone: fn(&S) -> io::Result<S>,
@@ -178,9 +185,10 @@ fn taken_whole<S: Read + Write + Send + 'static>(
     Ok(ether)
 }
 
-/// Reads the frames off `read` in a thread of their own, and hands over each
-/// that has bytes, then, once the stream ends, why, as `why` says. The
-/// thread ends with the stream, or at the next frame once nobody takes them.
+/// Reads frames from `read` in a separate thread, and passes on each one that
+/// is not empty, then, once the stream ends, the reason that `why` returns.
+/// The thread exits when the stream ends, or at the next frame once nobody
+/// receives them.
 fn reading(
     mut read: impl Read + Send + 'static,
     why: impl FnOnce() -> String + Send + 'static,
@@ -197,27 +205,29 @@ fn reading(
     heard
 }
 
-/// How long a program is given: to end once its input is over, and to say
-/// its last words once its output is over.
+/// How long a program is given to exit once its input is closed, and to
+/// finish writing its standard error once its output is closed.
 const GRACE: Duration = Duration::from_millis(500);
 
 /// Held while a program is started, so that programs are started one at a
-/// time. On macOS a pipe becomes close-on-exec in a second step: a program
-/// started from another thread in that moment inherits the pipe's ends and
-/// holds them open, and the program they belong to never sees its input end.
+/// time. On macOS, a pipe becomes close-on-exec in a second step: a program
+/// started from another thread in between inherits the pipe's ends and keeps
+/// them open, so the program they belong to never sees its input end.
 static STARTING: Mutex<()> = Mutex::new(());
 
-/// **An ether to a program this side starts**, over the program's standard
-/// input and output, with the frames of [`StreamEther`] on its one link. The
-/// program writes nothing else on its standard output. Each line it writes on
-/// its standard error is written on to this program's standard error as it
-/// comes.
+/// An ether to a child process that this side starts, over the program's
+/// standard input and output, with the frames of [`StreamEther`] on its only
+/// link.
 ///
-/// When the program ends by itself, the link ends with the last line it wrote
-/// to its standard error, or with `the program went away` when it wrote none,
-/// and then the medium is over. When the ether is dropped, the program's
-/// input ends, and a program that has not ended half a second later is ended;
-/// either way it is reaped before the drop returns.
+/// The program must write nothing else to its standard output. Each line it
+/// writes to its standard error is forwarded to this program's standard error
+/// as it arrives.
+///
+/// When the program exits on its own, the link ends with the last line it
+/// wrote to its standard error, or with `the program exited` if it wrote
+/// none, and then the medium is closed. When the ether is dropped, the
+/// program's standard input is closed, and a program that has not exited half
+/// a second later is killed; either way it is reaped before the drop returns.
 pub struct ProgramEther {
     /// The frames, over the program's standard output and input.
     stream: StreamEther,
@@ -226,9 +236,14 @@ pub struct ProgramEther {
 
 impl ProgramEther {
     /// Starts the program of `command`, whose standard input, output and
-    /// error become the ether's: each line the program writes on its standard
-    /// error is written on to this program's own as it comes. The error: the
-    /// program could not be started.
+    /// error are taken over by the ether.
+    ///
+    /// Each line the program writes to its standard error is forwarded to this
+    /// program's standard error as it arrives.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`io::Error`] if the program cannot be started.
     pub fn start(mut command: Command) -> io::Result<ProgramEther> {
         let starting = STARTING.lock();
         let started = command
@@ -238,19 +253,19 @@ impl ProgramEther {
             .spawn();
         drop(starting);
         let mut program = started?;
-        let input = program.stdin.take().expect("its input is piped");
-        let output = program.stdout.take().expect("its output is piped");
-        let errors = program.stderr.take().expect("its errors are piped");
-        // Its standard error is read to the end, each line written on as it
-        // comes, so that a program that says a lot there is never held up by
-        // it.
+        let input = program.stdin.take().expect("stdin should be piped");
+        let output = program.stdout.take().expect("stdout should be piped");
+        let errors = program.stderr.take().expect("stderr should be piped");
+        // Its standard error is read to the end, and each line is forwarded as
+        // it arrives, so that a program that writes a lot there is never
+        // blocked by it.
         let (said, last_words) = mpsc::channel();
         thread::spawn(move || {
             let _ = said.send(last_line(errors));
         });
         let why = move || {
             let said = last_words.recv_timeout(GRACE).ok().flatten();
-            said.unwrap_or_else(|| "the program went away".to_string())
+            said.unwrap_or_else(|| "the program exited".to_string())
         };
         let stream = StreamEther {
             write: Box::new(input),
@@ -274,22 +289,22 @@ impl Ether for ProgramEther {
 
 impl Drop for ProgramEther {
     fn drop(&mut self) {
-        // The program's input ends with the writer.
+        // Dropping the writer closes the program's standard input.
         self.stream.write = Box::new(io::sink());
         let ending = Instant::now() + GRACE;
         while matches!(self.program.try_wait(), Ok(None)) && Instant::now() < ending {
             thread::sleep(Duration::from_millis(10));
         }
-        // A program that has not ended by now is ended, and either way it is
+        // A program that has not exited by now is killed, and either way it is
         // reaped.
         let _ = self.program.kill();
         let _ = self.program.wait();
     }
 }
 
-/// The last line of all that `read` says that is not blank, trimmed. Each
-/// line is written on to this program's standard error as it comes, its
-/// bytes as they are and a newline, and one that cannot be written is
+/// Returns the last line from `read` that is not blank, trimmed. Each line is
+/// forwarded to this program's standard error as it arrives, with its bytes
+/// unchanged and a newline after it, and a line that cannot be written is
 /// dropped.
 fn last_line(read: impl Read) -> Option<String> {
     BufReader::new(read)
@@ -303,26 +318,28 @@ fn last_line(read: impl Read) -> Option<String> {
         .last()
 }
 
-/// **A medium in memory**, for trying things out and for tests.
-/// [`LocalEther::new`] is the first end of a new medium, and
-/// [`LocalEther::peer`] gives another end, joined to the end it is asked of
-/// by a link of its own. An end numbers its links 1, 2, 3 and so on, in the
-/// order they were made, so a peer's link to the end that made it is 1. A
-/// frame from a peer arrives on its link from the `who` it was made with, and
-/// a frame to a peer arrives from 0.
+/// A medium in memory, for experiments and tests.
 ///
-/// It loses nothing. An end that is dropped ends its link at the other side
-/// with `the other end went away`. An end is over once it has had links and
-/// every one of them is gone: a peer once the end that made it is gone, and
-/// the first end once it has had peers and every one of them is gone.
+/// [`LocalEther::new`] creates the first end of a new medium, and
+/// [`LocalEther::peer`] returns another end, connected to the end it is
+/// called on by a separate link. An end numbers its links 1, 2, 3 and so on,
+/// in the order they were created, so a peer's link to the end that created
+/// it is 1. A frame from a peer arrives on its link from the `who` the peer
+/// was created with, and a frame sent to a peer arrives from 0.
+///
+/// It never loses a frame. An end that is dropped ends its link at the other
+/// side with `the other end closed`. An end is closed once it has had
+/// links and all of them have ended: a peer once the end that created it is
+/// gone, and the first end once it has had peers and all of them are gone.
 pub struct LocalEther {
     /// What arrives at this end.
     inbox: Receiver<Arrived>,
-    /// Into this end's own inbox, for the ends it is joined to.
+    /// A sender into this end's own inbox, for the ends it is connected to.
     me: Sender<Arrived>,
-    /// The links that stand, by number.
+    /// The open links, keyed by number.
     links: HashMap<u32, Link>,
-    /// The number of the next link made: above 1 once there has been one.
+    /// The number of the next link to be created: above 1 once there has
+    /// been one.
     next: u32,
 }
 
@@ -330,14 +347,14 @@ pub struct LocalEther {
 struct Link {
     /// The inbox of the end on the other side.
     to: Sender<Arrived>,
-    /// The link's number there.
+    /// The link's number at the other end.
     there: u32,
-    /// Who a frame from this end comes from, there.
+    /// The `who` that a frame from this end arrives with at the other end.
     who: u32,
 }
 
 impl LocalEther {
-    /// The first end of a new medium, with no link yet.
+    /// Creates the first end of a new medium, with no links.
     pub fn new() -> LocalEther {
         let (me, inbox) = mpsc::channel();
         LocalEther {
@@ -348,8 +365,8 @@ impl LocalEther {
         }
     }
 
-    /// Another end of the medium, joined to this one by a link of its own: a
-    /// frame from it arrives here from `who`.
+    /// Creates another end of the medium, connected to this one by a separate
+    /// link: a frame from it arrives here from `who`.
     pub fn peer(&mut self, who: u32) -> LocalEther {
         let (me, inbox) = mpsc::channel();
         let here = self.next;
@@ -396,7 +413,7 @@ impl Ether for LocalEther {
         if self.next > 1 && self.links.is_empty() {
             return Arrived::Over;
         }
-        // An end holds a way into its own inbox, so the inbox never closes.
+        // An end holds a sender into its own inbox, so the inbox never closes.
         let arrived = self.inbox.recv_timeout(wait).unwrap_or(Arrived::Nothing);
         if let Arrived::Ended { link, .. } = &arrived {
             self.links.remove(link);
@@ -408,7 +425,7 @@ impl Ether for LocalEther {
 impl Drop for LocalEther {
     fn drop(&mut self) {
         for Link { to, there, .. } in self.links.values() {
-            let why = "the other end went away".to_string();
+            let why = "the other end closed".to_string();
             let _ = to.send(Arrived::Ended { link: *there, why });
         }
     }

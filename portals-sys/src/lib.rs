@@ -1,31 +1,33 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! **The portals core in C, built into the crate, and the plain functions
-//! over it.**
+//! The portals core in C, compiled into the crate, and raw FFI bindings to it.
 //!
 //! The build compiles the core from `portals-c/core/src`, a git submodule in
-//! this crate's folder, with the limits it fixes: 32 names, 64 connections,
-//! and frames and queues of 65,535 bytes. A program that uses the crate
-//! cannot change them.
-//! `src/shim.c` makes one core on the heap with its table of members, and
-//! plain functions over it, and says what each does. This crate declares them
-//! for Rust and nothing more: the crate `portals` is them made safe.
+//! this crate's folder, with the limits that the crate sets: 32 names, 64
+//! connections, and frames and queues of 65,535 bytes. An application that
+//! uses the crate cannot change them.
+//! `src/shim.c` creates one core on the heap with its table of members,
+//! defines C functions that wrap it, and documents each one. This crate only
+//! declares them for Rust: the `portals` crate is the safe wrapper around
+//! them.
 //!
-//! One caller at a time: nothing here may be called from two threads at once,
-//! and nothing the core calls back may call into it again.
+//! The core has one caller at a time: nothing here may be called from two
+//! threads at the same time, and no callback from the core may call into it
+//! again.
 
 use std::ffi::{c_char, c_void};
 
-/// A core, which only C looks inside.
+/// A core, which is opaque: only C reads inside it.
 #[repr(C)]
 pub struct Core {
     _inside: [u8; 0],
 }
 
-/// The limits the core was built with: the names it exposes at once, its
-/// connections at once, the largest frame it sends, and the bytes of a
-/// connection's entries not confirmed yet.
+/// The limits the core was built with: the number of names it can expose at
+/// the same time, the number of connections at the same time, the largest
+/// frame it sends, and the bytes that a connection's unacknowledged entries
+/// may take.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -35,14 +37,15 @@ pub struct Limits {
     pub queue: u32,
 }
 
-/// How a frame leaves: `(context, link, frame, length)`.
+/// The callback that sends a frame: `(context, link, frame, length)`.
 pub type Sends = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize);
-/// Who may call: `(context, name, name_length, who, action, action_length)`.
+/// The callback that decides who may call: `(context, name, name_length,
+/// who, action, action_length)`.
 pub type Allows =
     unsafe extern "C" fn(*mut c_void, *const u8, usize, u32, *const u8, usize) -> bool;
-/// What answers an action: `(context, name, name_length, action,
+/// The callback that handles an action: `(context, name, name_length, action,
 /// action_length, who, connection, payload, payload_length, room, capacity,
-/// length)`, answering the code.
+/// length)`, which returns the code.
 pub type Acts = unsafe extern "C" fn(
     *mut c_void,
     *const u8,
@@ -57,8 +60,8 @@ pub type Acts = unsafe extern "C" fn(
     usize,
     *mut usize,
 ) -> u32;
-/// What happened: `(context, type, connection, index, name, name_length, who,
-/// action, action_length, code, body, body_length)`.
+/// The callback that reports an event: `(context, type, connection, index,
+/// name, name_length, who, action, action_length, code, body, body_length)`.
 pub type Tells = unsafe extern "C" fn(
     *mut c_void,
     u32,
@@ -74,7 +77,7 @@ pub type Tells = unsafe extern "C" fn(
     usize,
 );
 
-// The functions of `src/shim.c`, which says what each does.
+// The functions of `src/shim.c`, where each one is documented.
 unsafe extern "C" {
     pub fn portals_sys_new(
         context: *mut c_void,

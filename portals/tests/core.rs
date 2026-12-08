@@ -9,15 +9,15 @@ use std::sync::{Arc, Mutex};
 use portals::{Allow, Call, Code, Core, Error, Event, Exposed, Limits, limits, pack, unpack};
 use serde_json::{Value, json};
 
-/// The one link the two cores of a test share.
+/// The single link that the two cores of a test share.
 const LINK: u32 = 1;
-/// Who the host's medium vouches for.
+/// The sender's identity, as reported to the host.
 const WHO: u32 = 501;
 
-/// What a closure answers an action with.
+/// What a closure returns for an action.
 type Answer = Result<Vec<u8>, Error>;
 
-/// Answers every action with nothing.
+/// Replies to every action with no value.
 fn silent(_: Call) -> Answer {
     Ok(Vec::new())
 }
@@ -34,8 +34,8 @@ fn system<'a>(actions: &'a [&'a str]) -> Exposed<'a> {
 }
 
 /// Carries every frame each core has for the other until neither has one,
-/// and answers what the host and the visitor were told. Two cores that never
-/// fall silent are a failure, not a test that never ends.
+/// and returns the events reported to the host and to the visitor. Two cores
+/// that never fall silent fail the test instead of making it run forever.
 fn carry(host: &mut Core, visitor: &mut Core) -> (Vec<Event>, Vec<Event>) {
     let (mut hosted, mut visited) = (Vec::new(), Vec::new());
     for _ in 0..100 {
@@ -55,8 +55,8 @@ fn carry(host: &mut Core, visitor: &mut Core) -> (Vec<Event>, Vec<Event>) {
     panic!("the two cores never fell silent");
 }
 
-/// A host exposing `exposed` under `system`, answered by `act`, and a
-/// visitor inside it, with the visitor's connection.
+/// Returns a host exposing `exposed` under `system`, handled by `act`, a
+/// visitor that has entered it, and the visitor's connection.
 fn entered(
     exposed: Exposed,
     act: impl FnMut(Call) -> Answer + Send + 'static,
@@ -68,8 +68,9 @@ fn entered(
     (host, visitor, connection)
 }
 
-/// A host exposing `system`, with the action `fill`, and a visitor inside it
-/// that brings `act`: the host's connection to the visitor, and the visit.
+/// Returns a host exposing `system`, with the action `fill`, a visitor that
+/// has entered it and provides `act`, the host's connection to the visitor,
+/// and the visit.
 fn brought(act: impl FnMut(Call) -> Answer + Send + 'static) -> (Core, Core, u32, u32) {
     let (mut host, mut visitor) = (Core::new().unwrap(), Core::new().unwrap());
     assert!(host.expose("system", system(&["fill"]), silent));
@@ -81,7 +82,7 @@ fn brought(act: impl FnMut(Call) -> Answer + Send + 'static) -> (Core, Core, u32
     (host, visitor, *connection, visit)
 }
 
-/// What the one call `index` came to, as its caller was told it.
+/// The result of the single call `index`, as reported to its caller.
 fn reply(told: &[Event], index: u32) -> Result<Option<Value>, Error> {
     let [
         Event::Reply {
@@ -97,7 +98,7 @@ fn reply(told: &[Event], index: u32) -> Result<Option<Value>, Error> {
         .map(|value| value.map(|packed| unpack(&packed).unwrap()))
 }
 
-/// What the one call `action` comes to.
+/// Makes the single call `action`, and returns its result.
 fn asked(
     host: &mut Core,
     visitor: &mut Core,
@@ -164,7 +165,7 @@ fn describe_is_answered_by_the_core_with_the_type() {
 
 #[test]
 fn an_action_is_handed_who_asks_and_the_payload_and_its_answer_is_the_reply() {
-    /// A call as its closure was handed it.
+    /// A call as its closure received it.
     type Asked = (String, u32, Vec<u8>);
     let seen: Arc<Mutex<Vec<Asked>>> = Arc::default();
     let act = {
@@ -297,7 +298,7 @@ fn a_link_that_ended_ends_its_visitors_and_its_visits_with_the_reason_and_sends_
     assert_eq!(host.sent(), []);
     assert_eq!(host.link_ended(LINK, "the stream closed"), []);
 
-    // An empty reason is no message.
+    // An empty reason means no message.
     let (mut host, _visitor, _) = entered(system(&[]), silent);
     let ended = host.link_ended(LINK, "");
     let [Event::Close { error, .. }] = ended.as_slice() else {
@@ -391,7 +392,7 @@ fn a_call_into_a_visit_is_answered_unknown() {
 
 #[test]
 fn act_is_handed_the_connection_the_call_came_on_on_either_side() {
-    /// Each call as a closure was handed it: the name, who, the connection.
+    /// Each call as a closure received it: the name, who, the connection.
     type Seen = Arc<Mutex<Vec<(String, u32, u32)>>>;
     fn noting(seen: &Seen) -> impl FnMut(Call) -> Answer + Send + 'static {
         let seen = seen.clone();
@@ -404,7 +405,7 @@ fn act_is_handed_the_connection_the_call_came_on_on_either_side() {
     let seen: Seen = Arc::default();
     let (mut host, mut visitor) = (Core::new().unwrap(), Core::new().unwrap());
     assert!(host.expose("system", system(&["read"]), noting(&seen)));
-    // A visit first, so that the two sides number their connections apart.
+    // A visit first, so that the two sides' connection numbers differ.
     visitor.enter("nothing", LINK).unwrap();
     let visit = visitor.enter_with("system", LINK, noting(&seen)).unwrap();
     let (hosted, _) = carry(&mut host, &mut visitor);
@@ -451,7 +452,7 @@ fn the_host_calls_what_the_visitor_brought_and_gets_its_value_or_its_error() {
         back("name", Some(&json!(["a"]))),
         Ok(Some(json!({ "name": "kitchen", "asked": ["a"] })))
     );
-    // An action the visitor did not bring is unknown.
+    // An action that the visitor does not provide is unknown.
     assert_eq!(back("rename", None), Err(Code::Unknown.into()));
     assert_eq!(
         back("heat", None).unwrap_err().to_string(),
@@ -479,7 +480,8 @@ fn an_answer_that_finds_no_room_is_kept_and_arrives_once_the_host_has_confirmed(
     };
     let (mut host, mut visitor, connection, visit) = brought(act);
     let index = host.call(connection, "ping", None).unwrap();
-    // The visitor's own calls fill its queue, and none of them is confirmed.
+    // The visitor's own calls fill its queue, and none of them is
+    // acknowledged.
     let mut calls = 0;
     for size in [30_000, 1_000, 30] {
         let payload = pack(&json!("a".repeat(size)));
@@ -490,15 +492,16 @@ fn an_answer_that_finds_no_room_is_kept_and_arrives_once_the_host_has_confirmed(
     while visitor.call(visit, "fill", None).is_some() {
         calls += 1;
     }
-    // The visitor takes the host's call as it comes, and its answer finds no
-    // room.
+    // The visitor accepts the host's call as soon as it arrives, and its
+    // reply does not fit in the queue.
     host.flush();
     for (_, frame) in host.sent() {
         assert_eq!(visitor.arrive(LINK, 0, &frame), []);
     }
     assert_eq!(*ran.lock().unwrap(), 1);
-    // Nothing is lost: once the host has confirmed the visitor's calls, the
-    // answer arrives, once, and every call of the visitor's is answered.
+    // Nothing is lost: once the host has acknowledged the visitor's calls,
+    // the reply arrives exactly once, and every call of the visitor gets a
+    // reply.
     let (hosted, visited) = carry(&mut host, &mut visitor);
     assert_eq!(reply(&hosted, index), Ok(Some(json!("pong"))));
     assert_eq!(visited.len(), calls);
@@ -573,7 +576,7 @@ fn allow_if_is_asked_for_every_call_enter_first_with_who_and_the_action() {
         ]
     );
 
-    // A visitor it does not let in gets the ended frame with denied.
+    // A visitor that it rejects receives the ended frame with denied.
     let (mut host, mut visitor) = (Core::new().unwrap(), Core::new().unwrap());
     let shut = Exposed {
         allow: Allow::If(Box::new(|who, _| who != WHO)),
@@ -643,7 +646,7 @@ fn an_action_s_error_message_reaches_the_caller() {
         refused.to_string(),
         "failed: the target would be above limits.high"
     );
-    // An error whose code is ok is failed, and keeps its message.
+    // An error whose code is ok becomes failed, and keeps its message.
     let refused = ask("cool").unwrap_err();
     assert_eq!(refused.to_string(), "failed: not a value");
     assert_eq!(ask("lock"), Err(Code::Denied.into()));

@@ -1,9 +1,9 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! Starts the program named on its command line, enters `greeter` in it,
-//! calls `hello`, prints what that call comes to, and leaves. What fails is
-//! printed on its standard error.
+//! Starts the program given on its command line, enters `greeter` in it,
+//! calls `hello`, prints the result, and leaves. Any error is printed to its
+//! standard error.
 
 use std::error::Error;
 use std::process::Command;

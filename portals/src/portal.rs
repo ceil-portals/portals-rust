@@ -1,13 +1,13 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! **A portal: a core on an ether**, and what a program hands it to expose
-//! actions under a name and to enter one.
+//! A portal, which is a core on an ether, and the builders the application
+//! passes it to expose actions under a name and to enter a name.
 //!
-//! One thread turns a portal's loop: it looks at the ether, hands the core
-//! what arrived, sends what the core says, and ticks the core once a second.
-//! The actions and the `on_` closures run inside that loop and are handed
-//! plain data, so nothing they do reaches the portal.
+//! One thread runs a portal's loop: it polls the ether, passes what arrived
+//! to the core, sends the frames the core builds, and ticks the core once a
+//! second. The actions and the `on_` closures run inside that loop and
+//! receive plain data, so nothing they do reaches the portal.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -21,40 +21,44 @@ use crate::{
 /// How often the portal ticks its core.
 const SECOND: Duration = Duration::from_secs(1);
 
-/// Why every connection ends once the ether is over.
-const OVER: &str = "the medium is over";
+/// The reason given to every connection that ends because the ether closed.
+const OVER: &str = "the medium closed";
 
-/// More than a frame carries besides a call's payload and the name of its
-/// action: its two ids, of 36 bytes each at most, and its numbers. A call the
-/// core refuses that comes this close to a frame is refused for its size.
+/// An upper bound on what a frame carries in addition to a call's payload and
+/// the name of its action: its two ids, of at most 36 bytes each, and its
+/// numbers. A call that the core rejects and that comes this close to the
+/// frame size is reported as rejected for its size.
 const AROUND: usize = 256;
 
-/// What answers an action exposed under a name.
+/// The closure that handles an action exposed under a name.
 type Action = Box<dyn FnMut(Option<Value>, &Visitor) -> Result<Option<Value>, Error> + Send>;
-/// What answers an action a visitor brings.
+/// The closure that handles an action a visitor provides.
 type Brought = Box<dyn FnMut(Option<Value>) -> Result<Option<Value>, Error> + Send>;
-/// Told when a visitor has come in.
+/// Called when a visitor's connection opens.
 type OnOpen = Box<dyn FnMut(&Visitor) + Send>;
-/// Told when a visitor is gone, and why.
+/// Called when a visitor's connection ends, with the reason.
 type OnClose = Box<dyn FnMut(&Visitor, &Error) + Send>;
-/// Told when a visit of this side is over, and why.
+/// Called when a visit of this side ends, with the reason.
 type OnVisitClose = Box<dyn FnMut(&Error) + Send>;
 
-/// **A visitor of a name this side exposes**, as an action and the `on_`
-/// closures of [`Exposing`] are handed it.
+/// A visitor of a name this side exposes, as passed to an action and to the
+/// `on_` closures of [`Exposing`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Visitor {
     /// The name it entered.
     pub name: String,
-    /// Who the medium vouches for, or 0.
+    /// The sender's identity, as reported by the ether, or 0 if the ether
+    /// identifies nobody.
     pub who: u32,
-    /// Its connection: [`Portal::call`] calls an action it brought on it, and
-    /// [`Portal::leave`] ends it.
+    /// Its connection: [`Portal::call`] calls an action that the visitor
+    /// provides on it, and [`Portal::leave`] ends it.
     pub connection: u32,
 }
 
-/// **Actions under a name**, for [`Portal::expose`]: what answers each
-/// action, who gets in, and what this side is told of its visitors.
+/// Actions under a name, for [`Portal::expose`].
+///
+/// It holds the closure that handles each action, who is allowed in, and the
+/// callbacks that report its visitors to this side.
 pub struct Exposing {
     name: String,
     description: Option<String>,
@@ -66,7 +70,8 @@ pub struct Exposing {
 }
 
 impl Exposing {
-    /// Actions under `name`, an id: none yet, and nobody let in.
+    /// Creates an `Exposing` for `name`, which must be an id, with no actions
+    /// and nobody allowed in.
     pub fn new(name: impl Into<String>) -> Exposing {
         Exposing {
             name: name.into(),
@@ -79,32 +84,34 @@ impl Exposing {
         }
     }
 
-    /// What it is, in words, which `@describe` says.
+    /// Sets a human-readable description, which `@describe` reports.
     pub fn description(mut self, text: impl Into<String>) -> Exposing {
         self.description = Some(text.into());
         self
     }
 
-    /// Its type, such as `env`: `@describe` then says the type and lists no
-    /// actions.
+    /// Sets its type, such as `env`. `@describe` then reports the type and
+    /// lists no actions.
     pub fn kind(mut self, text: impl Into<String>) -> Exposing {
         self.kind = Some(text.into());
         self
     }
 
-    /// Who may call its actions. Nobody, unless this says so.
+    /// Sets who may call its actions. Defaults to [`Allow::Nobody`].
     pub fn allow(mut self, allow: Allow) -> Exposing {
         self.allow = allow;
         self
     }
 
-    /// **An action**, `name`, answered by `act`: it is handed the payload,
-    /// `None` for none, and who called, and what it gives is what the call
-    /// comes to: a value, `None` for none, or an error, whose message reaches
-    /// the caller. An action that panics answers failed, with the message
+    /// Adds an action, `name`, handled by `act`.
+    ///
+    /// `act` is called with the payload (`None` if there is none) and the
+    /// visitor that called, and its return value is the result of the call: a
+    /// value, `None` for no value, or an error, whose message reaches the
+    /// caller. An action that panics replies failed, with the message
     /// `the action panicked`. `@describe` lists the actions in the order they
-    /// are given. An action given twice is the later one, listed in its
-    /// place.
+    /// are added. An action added twice keeps the later closure, listed at the
+    /// later position.
     pub fn action(
         mut self,
         name: impl Into<String>,
@@ -116,24 +123,25 @@ impl Exposing {
         self
     }
 
-    /// Told when a visitor has come in.
+    /// Called when a visitor's connection opens.
     pub fn on_open(mut self, told: impl FnMut(&Visitor) + Send + 'static) -> Exposing {
         self.on_open = Some(Box::new(told));
         self
     }
 
-    /// Told when a visitor is gone, and why, by anything but this side's own
-    /// [`Portal::leave`] or [`Portal::unexpose`].
+    /// Called when a visitor's connection ends, with the reason, unless this
+    /// side ended it with [`Portal::leave`] or [`Portal::unexpose`].
     pub fn on_close(mut self, told: impl FnMut(&Visitor, &Error) + Send + 'static) -> Exposing {
         self.on_close = Some(Box::new(told));
         self
     }
 }
 
-/// **Entering a name**, for [`Portal::enter`]: the actions this side brings
-/// for the host to call back, how long it waits to be let in, the link it
-/// enters over, and what it is told when the visit is over. A plain `&str` is
-/// the name with nothing more.
+/// Options for entering a name, for [`Portal::enter`].
+///
+/// They set the actions this side provides for the host to call back, how
+/// long it waits to be accepted, the link it enters over, and the callback
+/// for when the visit ends. A plain `&str` is the name with default options.
 pub struct Entering {
     name: String,
     actions: HashMap<String, Brought>,
@@ -143,8 +151,8 @@ pub struct Entering {
 }
 
 impl Entering {
-    /// Entering `name`, an id, bringing nothing, waiting 10 seconds to be let
-    /// in, over link 1.
+    /// Creates options for entering `name`, which must be an id: no actions,
+    /// a wait of 10 seconds to be accepted, and link 1.
     pub fn new(name: impl Into<String>) -> Entering {
         Entering {
             name: name.into(),
@@ -155,10 +163,12 @@ impl Entering {
         }
     }
 
-    /// **An action this side brings**, `name`, answered by `act`: it is
-    /// handed the payload of the host's call, `None` for none, and what it
-    /// gives is what that call comes to, as an action of [`Exposing`] gives
-    /// it. A call to an action this side did not bring is unknown.
+    /// Adds an action that this side provides, `name`, handled by `act`.
+    ///
+    /// `act` is called with the payload of the host's call (`None` if there is
+    /// none), and its return value is the result of that call, as for an
+    /// action of [`Exposing`]. A call to an action that this side does not
+    /// provide is unknown.
     pub fn action(
         mut self,
         name: impl Into<String>,
@@ -168,21 +178,23 @@ impl Entering {
         self
     }
 
-    /// How long to wait to be let in. When it runs out, this side leaves, so
-    /// that nothing of it stays on the other side, and the error is timeout.
+    /// Sets how long to wait to be accepted.
+    ///
+    /// When it expires, this side leaves, so that nothing of the visit remains
+    /// on the other side, and the error is timeout.
     pub fn timeout(mut self, timeout: Duration) -> Entering {
         self.timeout = timeout;
         self
     }
 
-    /// The link of the ether to enter over.
+    /// Sets the link of the ether to enter over.
     pub fn link(mut self, link: u32) -> Entering {
         self.link = link;
         self
     }
 
-    /// Told when the visit is over, and why, by anything but this side's own
-    /// [`Portal::leave`].
+    /// Called when the visit ends, with the reason, unless this side ended it
+    /// with [`Portal::leave`].
     pub fn on_close(mut self, told: impl FnMut(&Error) + Send + 'static) -> Entering {
         self.on_close = Some(Box::new(told));
         self
@@ -195,7 +207,7 @@ impl From<&str> for Entering {
     }
 }
 
-/// What a name exposed here tells of its visitors.
+/// The callbacks for the visitors of a name exposed here.
 struct Hooks {
     on_open: Option<OnOpen>,
     on_close: Option<OnClose>,
@@ -203,25 +215,26 @@ struct Hooks {
 
 /// A visit of this side.
 struct Visit {
-    /// The host has let it in.
+    /// Whether the host has accepted it.
     open: bool,
     on_close: Option<OnVisitClose>,
 }
 
-/// What the bytes of a payload or of an answer carry: no value for no bytes,
-/// and failed for bytes that are not one whole value.
+/// Reads the value in the bytes of a payload or a reply: no value for no
+/// bytes, and failed for bytes that are not exactly one complete value.
 fn value(bytes: &[u8]) -> Result<Option<Value>, Error> {
     if bytes.is_empty() {
         return Ok(None);
     }
     unpack(bytes).map(Some).ok_or_else(|| Error {
         code: Code::Failed,
-        message: "what arrived is not one whole value".into(),
+        message: "the received bytes are not exactly one readable value".into(),
     })
 }
 
-/// A name is an id, as the frames want it: 1 to 36 bytes, each a visible
-/// ASCII character, from `!` to `~`. Failed, saying so, where it is not.
+/// Checks that a name is an id, as the frames require: 1 to 36 bytes, each a
+/// visible ASCII character, from `!` to `~`. Returns a failed error with an
+/// explanation if it is not.
 fn id(name: &str) -> Result<(), Error> {
     if (1..=36).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Ok(());
@@ -229,56 +242,62 @@ fn id(name: &str) -> Result<(), Error> {
     Err(Error {
         code: Code::Failed,
         message: format!(
-            "{name:?} is not an id: an id is 1 to 36 visible ASCII characters, from ! to ~"
+            "{name:?} is not a valid id: an id must be 1 to 36 visible ASCII characters (! to ~)"
         ),
     })
 }
 
-/// **A portal: a core on an ether.** It exposes actions under names, enters
-/// names that other sides expose and calls their actions, and turns its own
-/// loop. One portal serves one ether, and one thread turns it:
-/// [`Portal::run`] or [`Portal::step`], and [`Portal::enter`] and
-/// [`Portal::call`] while they wait, so that what this side exposes keeps
-/// answering. It can go to another thread when its ether can.
+/// A portal: a core on an ether.
 ///
-/// Its clock is its own: it ticks the core once a second, so what the other
-/// side has not confirmed is said again, and a quiet visitor is counted in
-/// seconds. When a link of the ether ends, every connection on it is gone,
-/// with the ether's reason; when the ether is over, every connection is.
+/// It exposes actions under names, enters names that other cores expose and
+/// calls their actions, and runs its own loop. One portal serves one ether,
+/// and one thread runs it: [`Portal::run`] or [`Portal::step`], and
+/// [`Portal::enter`] and [`Portal::call`] while they wait, so that this side
+/// keeps replying to calls to the names it exposes. It can be moved to
+/// another thread if its ether can.
 ///
-/// The actions and the `on_` closures run inside the loop and are handed
-/// plain data: nothing they are given reaches the portal. An action that
-/// panics answers failed, with the message `the action panicked`; a panic in
-/// an `on_` closure goes up to whoever turned the loop.
+/// It has its own timer: it ticks the core once a second, so entries that the
+/// other side has not acknowledged are resent, and how long a visitor has
+/// been quiet is counted in seconds. When a link of the ether ends, every
+/// connection on it ends with [`Code::Gone`] and the ether's reason; when the
+/// ether closes, every connection ends with [`Code::Gone`] too.
+///
+/// The actions and the `on_` closures run inside the loop and receive plain
+/// data: nothing they receive gives access to the portal. An action that
+/// panics replies failed, with the message `the action panicked`; a panic in
+/// an `on_` closure propagates to the caller that ran the loop.
 pub struct Portal<E> {
     core: Core,
     ether: E,
-    /// What each name exposed here tells, by the name.
+    /// The callbacks of each name exposed here, keyed by the name.
     names: HashMap<String, Hooks>,
-    /// The visitors that stand, by their connection.
+    /// The visitors whose connections are open, keyed by their connection.
     visitors: HashMap<u32, Visitor>,
-    /// The visits of this side, entering or standing, by their connection.
+    /// The visits of this side, entering or open, keyed by their connection.
     visits: HashMap<u32, Visit>,
-    /// The links a frame arrived on or a visit entered over, and that have
-    /// not ended.
+    /// The links that a frame arrived on or a visit entered over, and that
+    /// have not ended.
     links: HashSet<u32>,
-    /// What the one `enter` or `call` that waits waits for: its connection,
-    /// and the call's index, or 0 for being let in.
+    /// What the single waiting `enter` or `call` is waiting for: its
+    /// connection, and the call's index, or 0 for being accepted.
     awaited: Option<(u32, u32)>,
-    /// What that came to, once it has.
+    /// The result of that wait, once there is one.
     outcome: Option<Result<Option<Value>, Error>>,
     /// When the core ticks next.
     tick: Instant,
-    /// The ether is over.
+    /// Whether the ether has closed.
     over: bool,
 }
 
 impl<E: Ether> Portal<E> {
-    /// A portal on `ether`, with nothing exposed and nothing entered. It
-    /// panics where there is no memory for a core.
+    /// Creates a portal on `ether`, with nothing exposed and nothing entered.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is not enough memory for a core.
     pub fn new(ether: E) -> Portal<E> {
         Portal {
-            core: Core::new().expect("no memory for a core"),
+            core: Core::new().expect("out of memory: could not allocate the portals core"),
             ether,
             names: HashMap::new(),
             visitors: HashMap::new(),
@@ -291,12 +310,20 @@ impl<E: Ether> Portal<E> {
         }
     }
 
-    /// **Exposes actions under a name**, for visitors to enter. The core
-    /// answers `@describe` itself, and a call to an action that is not there
-    /// unknown, before it reaches an action. Failed, with a message that
-    /// names which: the name is not an id, it is exposed already, the
-    /// description, the type or the name of an action holds a NUL, or every
-    /// place is taken.
+    /// Exposes actions under a name, for visitors to enter.
+    ///
+    /// The core replies to `@describe` itself, and replies unknown to a call
+    /// to an action that does not exist, before the call reaches an action.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Code::Failed`] error, with a message that names the cause,
+    /// if:
+    ///
+    /// - the name is not an id;
+    /// - the name is already exposed;
+    /// - the description, the type or the name of an action contains a NUL;
+    /// - no slot is free.
     pub fn expose(&mut self, exposing: Exposing) -> Result<(), Error> {
         let Exposing {
             name,
@@ -330,16 +357,16 @@ impl<E: Ether> Portal<E> {
             Ok(given.as_ref().map_or_else(Vec::new, pack))
         };
         let message = if self.names.contains_key(&name) {
-            format!("{name:?} is exposed already")
+            format!("{name:?} is already exposed")
         } else if description.as_deref().unwrap_or_default().contains('\0') {
-            "the description holds a NUL".into()
+            "the description contains a NUL".into()
         } else if kind.as_deref().unwrap_or_default().contains('\0') {
-            "the type holds a NUL".into()
+            "the type contains a NUL".into()
         } else if listed.iter().any(|action| action.contains('\0')) {
-            "the name of an action holds a NUL".into()
+            "the name of an action contains a NUL".into()
         } else if !self.core.expose(&name, exposed, act) {
             let limit = limits().names;
-            format!("every place is taken: one core exposes {limit} names at once")
+            format!("limit reached: a core can expose at most {limit} names")
         } else {
             self.names.insert(name, Hooks { on_open, on_close });
             return Ok(());
@@ -350,8 +377,10 @@ impl<E: Ether> Portal<E> {
         })
     }
 
-    /// Takes a name back. Its visitors get the ended frame, and nothing on
-    /// this side is told of them.
+    /// Removes an exposed name.
+    ///
+    /// Its visitors receive the ended frame, and no callback on this side is
+    /// called for them.
     pub fn unexpose(&mut self, name: &str) {
         self.core.unexpose(name);
         self.names.remove(name);
@@ -359,12 +388,20 @@ impl<E: Ether> Portal<E> {
         self.send();
     }
 
-    /// **Enters** what another side exposes under a name, and waits until the
-    /// host lets this side in: answers the connection, for [`Portal::call`]
-    /// and [`Portal::leave`]. Turned away, the error is the host's answer:
-    /// denied, or gone where nobody exposes the name. Timeout: nobody let
-    /// this side in within its timeout, and it left. Failed, with a message
-    /// that names which: the name is not an id, or every place is taken.
+    /// Enters what another side exposes under a name, and blocks until the
+    /// host accepts this side.
+    ///
+    /// Returns the connection, for [`Portal::call`] and [`Portal::leave`].
+    ///
+    /// # Errors
+    ///
+    /// - If the host rejects this side, the error that the host sent:
+    ///   [`Code::Denied`], or [`Code::Gone`] if nothing is exposed under the
+    ///   name.
+    /// - [`Code::Timeout`] if this side was not accepted within its timeout,
+    ///   in which case it has left.
+    /// - [`Code::Failed`], with a message that names the cause, if the name is
+    ///   not an id or no slot is free.
     pub fn enter(&mut self, entering: impl Into<Entering>) -> Result<u32, Error> {
         let Entering {
             name,
@@ -383,8 +420,7 @@ impl<E: Ether> Portal<E> {
         };
         let Some(connection) = self.core.enter_with(&name, link, act) else {
             let limit = limits().connections;
-            let message =
-                format!("every place is taken: one core holds {limit} connections at once");
+            let message = format!("limit reached: a core can hold at most {limit} connections");
             return Err(Error {
                 code: Code::Failed,
                 message,
@@ -409,17 +445,28 @@ impl<E: Ether> Portal<E> {
         }
     }
 
-    /// **Calls an action** on a connection, and waits for what it comes to
-    /// for as long as the connection lives: a value, `None` for none, or the
-    /// error. On a visit of this side it calls an action of the host; on a
-    /// visitor's connection, an action the visitor brought. Gone: the
-    /// connection ended while the call waited, with why, or it was not one
-    /// that stands. Failed, with a message that names which: the action's
-    /// name holds a NUL; this side is the host, and the name starts with
-    /// `@`, which a host does not call on its visitor; the payload and the
-    /// action's name do not fit a frame with what else it carries; or there
-    /// is no room for the call now, as a connection keeps only so many bytes
-    /// of calls and replies until the other side confirms them.
+    /// Calls an action on a connection, and waits for the result for as long
+    /// as the connection is open.
+    ///
+    /// On a visit of this side, it calls an action of the host; on a
+    /// visitor's connection, it calls an action that the visitor provides.
+    /// Returns the value, or `None` for no value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that the call ended with, and also:
+    ///
+    /// - [`Code::Gone`] if the connection ended while the call was waiting,
+    ///   with the reason, or if the connection was not open.
+    /// - [`Code::Failed`], with a message that names the cause, if:
+    ///   - the action's name contains a NUL;
+    ///   - this side is the host and the name starts with `@`, which a host
+    ///     does not call on its visitor;
+    ///   - the payload and the action's name do not fit in a frame together
+    ///     with the rest of what it carries;
+    ///   - there is no space for the call right now, as a connection holds
+    ///     only so many bytes of calls and replies until the other side
+    ///     acknowledges them.
     pub fn call(
         &mut self,
         connection: u32,
@@ -429,9 +476,15 @@ impl<E: Ether> Portal<E> {
         self.call_within(connection, action, payload, Duration::MAX)
     }
 
-    /// **Calls an action, and waits `timeout` at most**: then the error is
-    /// timeout. The call is not taken back, and an answer that comes later is
-    /// dropped. Otherwise as [`Portal::call`].
+    /// Calls an action, and waits at most `timeout`.
+    ///
+    /// When the timeout expires, the call is not cancelled, and a reply that
+    /// arrives later is dropped. Otherwise it behaves like [`Portal::call`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Code::Timeout`] if the result does not arrive within
+    /// `timeout`, and otherwise the errors of [`Portal::call`].
     pub fn call_within(
         &mut self,
         connection: u32,
@@ -448,19 +501,19 @@ impl<E: Ether> Portal<E> {
         let size = packed.as_ref().map_or(0, Vec::len) + action.len();
         let Limits { frame, queue, .. } = limits();
         let message = if action.contains('\0') {
-            "the name of the action holds a NUL".into()
+            "the name of the action contains a NUL".into()
         } else if self.visitors.contains_key(&connection) && action.starts_with('@') {
-            "a host does not call a name that starts with @ on a visitor".into()
+            "a host cannot call a name that starts with @ on a visitor".into()
         } else if let Some(index) = self.core.call(connection, action, packed.as_deref()) {
             self.send();
             return self.wait(connection, index, Instant::now().checked_add(timeout));
         } else if size + AROUND > frame {
             format!(
-                "the payload and the action's name come to {size} bytes, and a frame holds {frame} at most, with its ids and numbers"
+                "the payload and the action's name total {size} bytes, but a frame can hold at most {frame} bytes, including its ids and numbers"
             )
         } else {
             format!(
-                "there is no room for the call now: a connection keeps {queue} bytes of calls and replies until the other side confirms them"
+                "not enough space in the queue for the call: a connection holds at most {queue} bytes of unacknowledged calls and replies"
             )
         };
         Err(Error {
@@ -469,9 +522,10 @@ impl<E: Ether> Portal<E> {
         })
     }
 
-    /// **Ends a connection** from this side: a visit of this side, or a
-    /// visitor's. The other side gets the ended frame, and nothing on this
-    /// side is told of it.
+    /// Ends a connection from this side: a visit of this side, or a visitor's.
+    ///
+    /// The other side receives the ended frame, and no callback on this side
+    /// is called for it.
     pub fn leave(&mut self, connection: u32) {
         self.core.leave(connection);
         self.visits.remove(&connection);
@@ -479,10 +533,12 @@ impl<E: Ether> Portal<E> {
         self.send();
     }
 
-    /// **One turn of the loop**: looks at the ether for at most `wait`, and no
-    /// longer than until the core's next tick, takes what arrived, and sends
-    /// what waits. The core ticks once a second, whatever `wait` is. False
-    /// once the ether is over, and from then on.
+    /// Runs one iteration of the loop.
+    ///
+    /// It polls the ether for at most `wait`, and no longer than until the
+    /// core's next tick, processes what arrived, and sends what is pending.
+    /// The core ticks once a second, whatever `wait` is. Returns false once
+    /// the ether has closed, and on every call after that.
     pub fn step(&mut self, wait: Duration) -> bool {
         if self.over {
             return false;
@@ -517,13 +573,13 @@ impl<E: Ether> Portal<E> {
         !self.over
     }
 
-    /// Turns the loop until the ether is over.
+    /// Runs the loop until the ether closes.
     pub fn run(&mut self) {
         while self.step(SECOND) {}
     }
 
-    /// Makes a frame for each connection that has something to say, and
-    /// hands every frame the core made to the ether.
+    /// Builds a frame for each connection that has something to send, and
+    /// passes every frame the core built to the ether.
     fn send(&mut self) {
         self.core.flush();
         for (link, frame) in self.core.sent() {
@@ -531,8 +587,8 @@ impl<E: Ether> Portal<E> {
         }
     }
 
-    /// Turns the loop until `connection` is let in (`index` 0) or its call
-    /// `index` comes to something, or until `until`, when there is one: then
+    /// Runs the loop until `connection` is accepted (`index` 0) or its call
+    /// `index` has a result, or until `until`, if there is one, in which case
     /// the error is timeout.
     fn wait(
         &mut self,
@@ -565,8 +621,8 @@ impl<E: Ether> Portal<E> {
         outcome
     }
 
-    /// Takes what the core told: who came in and who is gone, on both sides,
-    /// and what the `enter` or `call` that waits came to.
+    /// Processes the events the core reported: which connections opened and
+    /// ended, on both sides, and the result of the waiting `enter` or `call`.
     fn told(&mut self, events: Vec<Event>) {
         for event in events {
             match event {
@@ -635,8 +691,7 @@ impl<E: Ether> Portal<E> {
     }
 }
 
-/// The README of the crate's folder, whose Rust the doc tests compile and
-/// run.
+/// The crate's README, whose Rust code the doctests compile and run.
 #[cfg(doctest)]
 #[doc = include_str!("../../README.md")]
 struct Readme;

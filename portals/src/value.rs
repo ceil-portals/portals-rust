@@ -1,39 +1,42 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! **Values as a payload carries them: JSON to CBOR bytes and back.**
+//! Values in the form a payload carries them: JSON to CBOR bytes and back.
 //!
-//! A payload and an answer are any one value: null, true, false, a number,
-//! text, a list, or a map with text keys. The core never looks inside one; it
-//! travels as bytes, and the far side reads them the same way.
+//! A payload and a result are each exactly one value: null, true, false, a
+//! number, a string, a list, or a map with string keys. The core never looks
+//! inside a value; it travels as bytes, and the other side reads them the
+//! same way.
 //!
-//! Every length is definite. A number with no fraction goes as an integer, up
-//! to 64 bits and below zero too, in its shortest form; any other number goes
-//! as a 64-bit float. The members of a map go in the map's own order.
+//! Every length is definite. A number with no fractional part is written as
+//! an integer, up to 64 bits and negative numbers too, in its shortest form;
+//! any other number is written as a 64-bit float. The members of a map are
+//! written in the map's own order.
 //!
-//! Reading also takes a 32-bit float, and a byte string as a list of its
-//! bytes as numbers. A float that is no number reads as null. Anything else,
-//! bytes left over after the value, and lists and maps nested deeper than
-//! [`DEPTH`] are not read.
+//! Reading also accepts a 32-bit float, and a byte string as a list of its
+//! bytes as numbers. A float that is NaN or infinite reads as null. Anything
+//! else, bytes left over after the value, and lists and maps nested deeper
+//! than [`DEPTH`] are not read.
 
 use serde_json::{Map, Number, Value};
 
 /// How deep lists and maps may nest in a value that is read.
 const DEPTH: usize = 64;
 
-/// Two to the sixty-fourth: the first whole number an integer does not hold.
+/// Two to the power of 64: the smallest integer that a `u64` cannot hold.
 const PAST_U64: f64 = 18_446_744_073_709_551_616.0;
 
-/// **The bytes of `value`**, as CBOR. The members of a map go in the map's
-/// own order.
+/// Returns the CBOR bytes of `value`.
+///
+/// The members of a map are written in the map's own order.
 pub fn pack(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();
     write(value, &mut out);
     out
 }
 
-/// The head of an item: its kind in the top three bits, then `number` in as
-/// few bytes as hold it.
+/// Writes the head of an item: its major type in the top three bits, then
+/// `number` in as few bytes as can hold it.
 fn head(major: u8, number: u64, out: &mut Vec<u8>) {
     let (kind, bytes) = (major << 5, number.to_be_bytes());
     match number {
@@ -78,8 +81,8 @@ fn write(value: &Value, out: &mut Vec<u8>) {
     }
 }
 
-/// A whole number as an integer, whichever way JSON held it; any other
-/// number as a 64-bit float.
+/// Writes a number with no fractional part as an integer, however JSON stored
+/// it, and any other number as a 64-bit float.
 fn write_number(number: &Number, out: &mut Vec<u8>) {
     if let Some(whole) = number.as_u64() {
         head(0, whole, out);
@@ -98,28 +101,28 @@ fn write_number(number: &Number, out: &mut Vec<u8>) {
     }
 }
 
-/// The value `bytes` are, or `None` where they are not one value this side
-/// reads and nothing after it.
+/// Returns the value in `bytes`, or `None` if they are not exactly one value
+/// that this side can read, with nothing after it.
 pub fn unpack(bytes: &[u8]) -> Option<Value> {
     let mut rest = bytes;
     let value = read(&mut rest, DEPTH)?;
     rest.is_empty().then_some(value)
 }
 
-/// Takes the next `count` bytes off `rest`.
+/// Removes the next `count` bytes from `rest` and returns them.
 fn take<'a>(rest: &mut &'a [u8], count: usize) -> Option<&'a [u8]> {
     let (taken, after) = rest.split_at_checked(count)?;
     *rest = after;
     Some(taken)
 }
 
-/// A float as JSON holds one: null where it is no number.
+/// Converts a float to a JSON value: null if it is NaN or infinite.
 fn float(float: f64) -> Value {
     Number::from_f64(float).map_or(Value::Null, Value::Number)
 }
 
-/// Reads one value off `rest`, with `depth` more levels of lists and maps
-/// allowed inside it.
+/// Reads one value from `rest`, allowing `depth` more levels of lists and
+/// maps inside it.
 fn read(rest: &mut &[u8], depth: usize) -> Option<Value> {
     let first = take(rest, 1)?[0];
     let (major, info) = (first >> 5, first & 31);
@@ -128,10 +131,10 @@ fn read(rest: &mut &[u8], depth: usize) -> Option<Value> {
         24..28 => take(rest, 1 << (info - 24))?
             .iter()
             .fold(0, |number, byte| (number << 8) | u64::from(*byte)),
-        // An indefinite length, or a head nothing writes.
+        // An indefinite length, or a reserved head that no writer produces.
         _ => return None,
     };
-    // A length or a count is never more than the bytes that are left.
+    // A length or a count is never larger than the number of bytes left.
     let count = usize::try_from(number)
         .ok()
         .filter(|count| *count <= rest.len());
@@ -178,7 +181,7 @@ mod tests {
 
     use super::*;
 
-    /// The bytes a string of hex digits writes.
+    /// Returns the bytes that a string of hex digits represents.
     fn hex(digits: &str) -> Vec<u8> {
         (0..digits.len())
             .step_by(2)
@@ -223,7 +226,7 @@ mod tests {
         let long = json!("a".repeat(300));
         assert_eq!(pack(&long)[..3], [0x79, 0x01, 0x2c]);
         assert_eq!(unpack(&pack(&long)), Some(long));
-        // A map goes in its own order, whichever order the map keeps.
+        // A map is written in its own order, whichever order the map keeps.
         let map = json!({ "b": 1, "a": 2 });
         let mut bytes = vec![0xa2];
         for (key, member) in map.as_object().unwrap() {
@@ -243,7 +246,7 @@ mod tests {
             pack(&json!(9_007_199_254_740_992.0)),
             hex("1b0020000000000000")
         );
-        // Past 64 bits it stays a float.
+        // Beyond 64 bits it stays a float.
         assert_eq!(pack(&json!(PAST_U64)), hex("fb43f0000000000000"));
         assert_eq!(pack(&json!(-PAST_U64)), hex("fbc3f0000000000000"));
         assert_eq!(pack(&json!(-PAST_U64 / 2.0)), hex("3b7fffffffffffffff"));
@@ -251,17 +254,17 @@ mod tests {
 
     #[test]
     fn reading_takes_what_another_side_may_write() {
-        // A 32-bit float, a byte string, and a negative below 64 bits.
+        // A 32-bit float, a byte string, and a negative number below 64 bits.
         assert_eq!(unpack(&hex("fa3fc00000")), Some(json!(1.5)));
         assert_eq!(unpack(&hex("4301ff10")), Some(json!([1, 255, 16])));
         assert_eq!(
             unpack(&hex("3bffffffffffffffff")),
             Some(json!(-18_446_744_073_709_551_616.0))
         );
-        // A float that is no number, and text that is not UTF-8.
+        // A float that is NaN, and a string that is not valid UTF-8.
         assert_eq!(unpack(&hex("fb7ff8000000000000")), Some(json!(null)));
         assert_eq!(unpack(&hex("62c328")), Some(json!("\u{fffd}(")));
-        // The later of two members with one key.
+        // The later of two members with the same key.
         assert_eq!(unpack(&hex("a2616101616102")), Some(json!({ "a": 2 })));
     }
 
@@ -282,7 +285,7 @@ mod tests {
             "c000",       // a tag
             "f7",         // undefined
             "f93c00",     // a 16-bit float
-            "1c",         // a head nothing writes
+            "1c",         // a reserved head
             "9affffffff", // more items than there are bytes
             "7affffffff", // more text than there are bytes
         ] {

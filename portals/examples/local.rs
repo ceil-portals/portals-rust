@@ -1,9 +1,9 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! Both sides in one program, over a medium in memory: a host on a thread of
-//! its own exposes `greeter`, and this side enters it as 501, calls `hello`,
-//! prints what that call comes to, and leaves.
+//! Both sides in one program, over a medium in memory: a host on a separate
+//! thread exposes `greeter`, and this side enters it as 501, calls `hello`,
+//! prints the result, and leaves.
 
 use std::thread;
 
@@ -22,7 +22,7 @@ fn main() -> Result<(), Error> {
                 Ok(Some(json!(format!("hello, {}", visitor.who))))
             }),
     )?;
-    // The host turns until its medium is over: once its one peer is gone.
+    // The host runs until its medium closes, when its only peer is gone.
     let host = thread::spawn(move || home.run());
 
     let greeter = away.enter("greeter")?;
