@@ -1,8 +1,9 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! The three ready ethers driven by hand, with `send` and `poll`, and a core
-//! on one where a real host is needed. Every wait has a time limit.
+//! The three built-in ethers driven by hand, with `send` and `poll`, and a
+//! core on one in the tests that need a real host. Every wait has a time
+//! limit.
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
@@ -21,25 +22,25 @@ use serde_json::json;
 
 /// The longest a test waits for anything.
 const LIMIT: Duration = Duration::from_secs(5);
-/// How long a test looks to see that nothing arrives.
+/// How long a test polls to check that nothing arrives.
 const AWHILE: Duration = Duration::from_millis(50);
-/// How long a program is given to end once its input is over.
+/// How long a program is given to exit once its input is closed.
 const GRACE: Duration = Duration::from_millis(500);
-/// Set for the run of these tests that the test of standard error starts as
-/// its child.
+/// Set for the run of these tests that the standard error test starts as its
+/// child process.
 const CHILD: &str = "PORTALS_TEST_CHILD";
 
-/// A stream ether over one of two joined streams, and the other, which a
-/// read waits on for five seconds at most.
+/// Returns a stream ether over one of two connected streams, and the other
+/// stream, on which a read waits at most five seconds.
 fn joined() -> (StreamEther, UnixStream) {
     let (near, far) = UnixStream::pair().unwrap();
     far.set_read_timeout(Some(LIMIT)).unwrap();
     (StreamEther::new(near.try_clone().unwrap(), near), far)
 }
 
-/// Carries a frame each way over an ether that took a socket whole, vouching
-/// for 501, and drops it: `far`, the socket's other end, then reads the end
-/// of the stream before its read gives up.
+/// Carries a frame each way over an ether that owns a socket and reports 501
+/// as the sender's identity, and drops it: `far`, the socket's other end,
+/// then reads the end of the stream before its read times out.
 fn both_ways_then_dropped(ether: StreamEther, mut far: impl Read + Write) {
     let mut ether = ether.who(501);
     write_frame(&mut far, b"in").unwrap();
@@ -57,9 +58,9 @@ fn both_ways_then_dropped(ether: StreamEther, mut far: impl Read + Write) {
     assert_eq!(read_frame(&mut far).unwrap(), None);
 }
 
-/// The example `name`, which cargo builds into a folder `examples`. Where
-/// that folder is from the tests depends on cargo's version, so every folder
-/// above the tests is tried, the nearest first.
+/// Returns the path of the example `name`, which cargo builds into an
+/// `examples` folder. Where that folder is relative to the tests depends on
+/// cargo's version, so every folder above the tests is tried, nearest first.
 fn example(name: &str) -> PathBuf {
     let tests = std::env::current_exe().unwrap();
     tests
@@ -70,8 +71,8 @@ fn example(name: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("{name}, above {}: build the examples", tests.display()))
 }
 
-/// Turns a core on an ether until the core is told something, and answers
-/// that.
+/// Runs a core on an ether until the core reports an event, and returns the
+/// events.
 fn told(core: &mut Core, ether: &mut impl Ether) -> Vec<Event> {
     let until = Instant::now() + LIMIT;
     while Instant::now() < until {
@@ -92,7 +93,7 @@ fn told(core: &mut Core, ether: &mut impl Ether) -> Vec<Event> {
     panic!("the core was told nothing in {LIMIT:?}");
 }
 
-/// Whether the process `pid` is there.
+/// Returns whether the process `pid` exists.
 fn runs(pid: u32) -> bool {
     let asked = Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -101,7 +102,7 @@ fn runs(pid: u32) -> bool {
     asked.unwrap().success()
 }
 
-/// Ends the process it holds when its test fails, so that no program a test
+/// Kills the process it holds if its test fails, so that no program a test
 /// started outlives it.
 struct Ends(u32);
 
@@ -130,8 +131,8 @@ fn a_stream_carries_frames_both_ways() {
     );
     ether.send(StreamEther::LINK, b"out");
     assert_eq!(read_frame(&mut far).unwrap(), Some(b"out".to_vec()));
-    // A frame too long for its length in two bytes is lost, and nothing of
-    // it is written.
+    // A frame too long for a 2-byte length is lost, and nothing of it is
+    // written.
     ether.send(StreamEther::LINK, &[0; 0x1_0000]);
     ether.send(StreamEther::LINK, b"after");
     assert_eq!(read_frame(&mut far).unwrap(), Some(b"after".to_vec()));
@@ -174,7 +175,7 @@ fn a_frame_of_no_bytes_is_passed_over() {
 #[test]
 fn a_stream_that_closes_ends_its_link_once_and_then_is_over() {
     let (mut ether, mut far) = joined();
-    // What was half read is dropped.
+    // A partially read frame is dropped.
     far.write_all(b"\x00\x09half").unwrap();
     drop(far);
     assert_eq!(
@@ -198,10 +199,10 @@ fn a_unix_socket_taken_whole_carries_frames_both_ways_and_is_shut_down_when_its_
 
 #[test]
 fn a_tcp_socket_taken_whole_carries_frames_both_ways_and_is_shut_down_when_its_ether_is_dropped() {
-    // One connection, on this machine alone.
+    // One connection, on this machine only.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let near = TcpStream::connect_timeout(&listener.local_addr().unwrap(), LIMIT).unwrap();
-    // The connection is made, so `accept` waits for nothing.
+    // The connection is already made, so `accept` does not block.
     let (far, _) = listener.accept().unwrap();
     drop(listener);
     far.set_read_timeout(Some(LIMIT)).unwrap();
@@ -234,7 +235,8 @@ fn a_program_started_from_the_example_expose_is_entered_and_called_through_a_cor
     for (link, frame) in core.sent() {
         ether.send(link, &frame);
     }
-    // Its input ends with the ether, and it ends with its input.
+    // Its standard input closes with the ether, and it exits when its input
+    // closes.
     let dropped = Instant::now();
     drop(ether);
     assert!(dropped.elapsed() < GRACE, "{:?}", dropped.elapsed());
@@ -265,7 +267,7 @@ fn a_program_that_ends_by_itself_ends_the_link_with_the_last_line_it_wrote_to_st
         ether.poll(LIMIT),
         Arrived::Ended {
             link: StreamEther::LINK,
-            why: "the program went away".into(),
+            why: "the program exited".into(),
         }
     );
     assert_eq!(ether.poll(LIMIT), Arrived::Over);
@@ -274,8 +276,8 @@ fn a_program_that_ends_by_itself_ends_the_link_with_the_last_line_it_wrote_to_st
 #[test]
 fn each_line_a_started_program_writes_on_its_standard_error_reaches_this_programs_in_order() {
     if std::env::var_os(CHILD).is_some() {
-        // A line, a blank one, and one with spaces around it and no newline:
-        // the link ends with the last.
+        // A line, a blank line, and a line with spaces around it and no
+        // newline: the link ends with the last one.
         let mut says = Command::new("/bin/sh");
         says.args(["-c", r"printf 'first words\n\n  last words  ' >&2"]);
         let mut ether = ProgramEther::start(says).unwrap();
@@ -289,9 +291,9 @@ fn each_line_a_started_program_writes_on_its_standard_error_reaches_this_program
         assert_eq!(ether.poll(LIMIT), Arrived::Over);
         return;
     }
-    // A test cannot read its own standard error, so this one runs again,
-    // alone, in a child whose standard error, with what fails there, goes to
-    // a file.
+    // A test cannot read its own standard error, so this one runs again, on
+    // its own, in a child process whose standard error, including any failure
+    // output, goes to a file.
     let errors = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ether-standard-error");
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -308,8 +310,8 @@ fn each_line_a_started_program_writes_on_its_standard_error_reaches_this_program
     while child.try_wait().unwrap().is_none() && Instant::now() < until {
         thread::sleep(Duration::from_millis(10));
     }
-    // A child that has not ended by now is ended, and either way it is reaped
-    // before anything is asserted.
+    // A child that has not exited by now is killed, and either way it is
+    // reaped before anything is asserted.
     let _ = child.kill();
     let ended = child.wait().unwrap();
     let written = fs::read_to_string(&errors).unwrap();
@@ -331,8 +333,8 @@ fn a_program_that_cannot_be_started_is_the_error() {
 #[test]
 fn a_program_that_does_not_end_when_its_input_ends_is_gone_half_a_second_after_the_ether_is_dropped()
  {
-    // It says its process id in a frame of ten digits, then sleeps, and never
-    // reads its input.
+    // It writes its process id in a frame of ten digits, then sleeps, and
+    // never reads its input.
     let mut sleeper = Command::new("/bin/sh");
     sleeper.args(["-c", r"printf '\000\012%010d' $$; exec sleep 10"]);
     let mut ether = ProgramEther::start(sleeper).unwrap();
@@ -400,7 +402,7 @@ fn the_local_ether_carries_frames_both_ways_each_peer_on_a_link_of_its_own() {
 #[test]
 fn an_end_dropped_ends_its_link_once_and_the_first_end_is_over_once_every_peer_is_gone() {
     let mut first = LocalEther::new();
-    // With no peer yet it is not over: it waits.
+    // With no peers it is not closed: it waits.
     assert_eq!(first.poll(AWHILE), Arrived::Nothing);
     let (mut alice, bob) = (first.peer(501), first.peer(502));
     alice.send(1, b"last words");
@@ -416,7 +418,7 @@ fn an_end_dropped_ends_its_link_once_and_the_first_end_is_over_once_every_peer_i
     );
     let gone = |link| Arrived::Ended {
         link,
-        why: "the other end went away".into(),
+        why: "the other end closed".into(),
     };
     assert_eq!(first.poll(LIMIT), gone(1));
     assert_eq!(first.poll(AWHILE), Arrived::Nothing);
@@ -445,7 +447,7 @@ fn a_peer_is_over_once_the_first_end_is_gone() {
         peer.poll(LIMIT),
         Arrived::Ended {
             link: 1,
-            why: "the other end went away".into(),
+            why: "the other end closed".into(),
         }
     );
     assert_eq!(peer.poll(LIMIT), Arrived::Over);

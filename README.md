@@ -1,15 +1,17 @@
 # Portals in Rust
 
-Portals lets one program call the actions of another by name, over a pipe, a socket, a serial line or a radio. A program exposes actions under a name, another enters that name and calls them, and each call ends with a value or an error. This is portals in Rust: the portals core in C, built into the crate and made safe, and the ethers that carry its frames. The core complies with CEIL Portals, version 1.
+Portals lets one compute environment reach another: a browser page, a server, a phone app, a microcontroller. One side exposes actions under a name, and the other enters that name and calls them. It works over a pipe, a socket, a serial line or a radio, and each call returns a value or an error. This is portals in Rust: the portals core in C, compiled into the crate with a safe wrapper around it, and the ethers that carry its frames. The core complies with CEIL Portals, version 1.
 
-## Taking it
+## Crates
 
-| Folder | What it is |
+| Crate | Description |
 | --- | --- |
-| [`portals`](portals) | The library: the portal, the ethers, the core made safe, values and errors |
-| [`portals-sys`](portals-sys) | Builds the portals core in C into the crate, and declares the plain functions over it for Rust. `portals` stands on it; a program needs nothing of it |
+| [`portals`](portals) | The library: the portal, the ethers, a safe wrapper around the core, values and errors |
+| [`portals-sys`](portals-sys) | Compiles the portals core in C into the crate, and declares raw FFI bindings to it. `portals` is built on it; you never need to use it directly |
 
-A program takes it from crates.io:
+## Installation
+
+Add `portals` to your `Cargo.toml` from crates.io:
 
 ```toml
 [dependencies]
@@ -17,7 +19,7 @@ portals = "0.1"
 serde_json = "1"
 ```
 
-or by git:
+or as a git dependency:
 
 ```toml
 [dependencies]
@@ -25,7 +27,7 @@ portals = { git = "https://github.com/ceil-portals/portals-rust" }
 serde_json = "1"
 ```
 
-or by path, from a clone of this repository:
+or as a path dependency, from a clone of this repository:
 
 ```sh
 git clone --recurse-submodules https://github.com/ceil-portals/portals-rust
@@ -37,19 +39,19 @@ portals = { path = "../portals-rust/portals" }
 serde_json = "1"
 ```
 
-A value is a `serde_json::Value`, so a program takes `serde_json` too. The build compiles the portals core in C, which this repository holds as a git submodule in `portals-sys/portals-c`. From crates.io, the core's files come inside the crate `portals-sys`. For a dependency by git, cargo fetches the submodule by itself. A clone needs `--recurse-submodules`, or `git submodule update --init` afterwards. It needs Rust 1.95 or later, and a C compiler beside cargo. It needs no async runtime: one thread of the program's own turns a portal.
+A value is a `serde_json::Value`, so you also add `serde_json`. The build compiles the portals core in C, which this repository includes as a git submodule in `portals-sys/portals-c`. From crates.io, the core's source files are included in the `portals-sys` crate. For a git dependency, cargo fetches the submodule automatically. A clone needs `--recurse-submodules`, or `git submodule update --init` afterwards. It requires Rust 1.95 or later, and a C compiler alongside cargo. It does not need an async runtime: one thread of your program runs a portal.
 
-## The smallest programs
+## Examples
 
-`portals/examples/expose.rs` exposes the action `hello` under the name `greeter`, lets everyone in, and speaks on its standard input and output:
+`portals/examples/expose.rs` exposes the action `hello` under the name `greeter`, accepts every visitor, and communicates over its standard input and output:
 
 ```rust,no_run
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! Exposes the action `hello` under the name `greeter`, and lets everyone in.
-//! It speaks the frames on its standard input and output, and ends when its
-//! input ends.
+//! Exposes the action `hello` under the name `greeter`, and accepts every
+//! visitor. It exchanges frames over its standard input and output, and exits
+//! when its input closes.
 
 use portals::{Allow, Error, Exposing, Portal, StreamEther};
 use serde_json::json;
@@ -67,15 +69,15 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-`portals/examples/enter.rs` starts the program named on its command line, enters `greeter` in it, calls `hello`, and prints what that call comes to:
+`portals/examples/enter.rs` starts the program given on its command line, enters `greeter` in it, calls `hello`, and prints the result:
 
 ```rust,no_run
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! Starts the program named on its command line, enters `greeter` in it,
-//! calls `hello`, prints what that call comes to, and leaves. What fails is
-//! printed on its standard error.
+//! Starts the program given on its command line, enters `greeter` in it,
+//! calls `hello`, prints the result, and leaves. Any error is printed to its
+//! standard error.
 
 use std::error::Error;
 use std::process::Command;
@@ -100,7 +102,7 @@ fn greet(program: &str) -> Result<(), Box<dyn Error>> {
 }
 ```
 
-The second enters the first, or the `greeter` of [the C library's README](https://github.com/ceil-portals/portals-c#readme), built, and prints `"hello"`, the answer as JSON:
+The second example enters the first one, or the `greeter` program from [the C library's README](https://github.com/ceil-portals/portals-c#readme) once it is built, and prints `"hello"`, the result as JSON:
 
 ```sh
 cargo build -p portals --examples
@@ -108,15 +110,15 @@ target/debug/examples/enter target/debug/examples/expose
 target/debug/examples/enter ./greeter
 ```
 
-`portals/examples/local.rs` holds both sides in one program, over a medium in memory, with the host on a thread of its own:
+`portals/examples/local.rs` runs both sides in one program, over a medium in memory, with the host on a separate thread:
 
 ```rust
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! Both sides in one program, over a medium in memory: a host on a thread of
-//! its own exposes `greeter`, and this side enters it as 501, calls `hello`,
-//! prints what that call comes to, and leaves.
+//! Both sides in one program, over a medium in memory: a host on a separate
+//! thread exposes `greeter`, and this side enters it as 501, calls `hello`,
+//! prints the result, and leaves.
 
 use std::thread;
 
@@ -135,7 +137,7 @@ fn main() -> Result<(), Error> {
                 Ok(Some(json!(format!("hello, {}", visitor.who))))
             }),
     )?;
-    // The host turns until its medium is over: once its one peer is gone.
+    // The host runs until its medium closes, when its only peer is gone.
     let host = thread::spawn(move || home.run());
 
     let greeter = away.enter("greeter")?;
@@ -150,13 +152,13 @@ fn main() -> Result<(), Error> {
 
 `cargo run -p portals --example local` prints `"hello, 501"`.
 
-## Who gets in
+## Access control
 
-Nobody, unless the program says so. `allow` of `Exposing` says who may call the actions of a name:
+No visitor is accepted unless you allow it. The `allow` method of `Exposing` sets who may call the actions of a name:
 
-- `Allow::Nobody`, unless `allow` says otherwise: a visitor that enters is turned away with `denied`.
-- `Allow::Everyone`: everyone, named on purpose, as the programs above do.
-- `Allow::If(closure)`: the closure is asked with who the medium vouches for and the action, each time a call into the name arrives, `@enter` first, and a call it refuses is answered `denied`. The other side says a call again until this side has taken it, so the closure may be asked more than once for a call that runs once: it decides, and does nothing else. One that panics lets nobody in. Here everyone gets in and calls every action but `reset`, which only 501 may call:
+- `Allow::Nobody`, the default: a visitor that enters is rejected with `denied`.
+- `Allow::Everyone`: everyone. You must choose it explicitly, as the programs above do.
+- `Allow::If(closure)`: the closure is called with the sender's identity, as reported by the ether, and the action, each time a call to the name arrives, starting with `@enter`, and a call it rejects gets `denied`. The other side resends a call until this side acknowledges it, so the closure may be called more than once for a call that runs only once: it must make the decision and do nothing else. If the closure panics, the call is denied. Here every visitor is accepted and may call every action except `reset`, which only 501 may call:
 
 ```rust
 use portals::{Allow, Exposing};
@@ -165,32 +167,32 @@ let sensor = Exposing::new("sensor")
     .allow(Allow::If(Box::new(|who, action| action != "reset" || who == 501)));
 ```
 
-`who` is who the medium vouches for, as a number, or 0 where it vouches for nobody, as a pipe does. A host drops every frame of a connection that comes from anybody but the one who began it.
+`who` is the sender's identity, as reported by the ether: a `u32`, or 0 if the ether identifies nobody, as with a pipe. A host drops every frame of a connection that comes from anyone other than the sender that started the connection.
 
 ## Calls, values and errors
 
-A payload, and what a call comes to, is one value, a `serde_json::Value`: null, true, false, a number, text, a list, or a map with text keys. `None` is no payload, or no value, and null is a value of its own: an action handed `None` was called with nothing, and one that gives `Ok(None)` answers with nothing. A value travels as CBOR. A number with no fraction goes as an integer, and any other as a 64-bit float, and the members of a map go in the map's own order.
+A payload and a call's result are each one value, a `serde_json::Value`: null, true, false, a number, a string, a list, or a map with string keys. `None` means no payload, or no value, and null is a separate value: an action that receives `None` was called with no payload, and an action that returns `Ok(None)` replies with no value. A value travels as CBOR, or as JSON with the `Json` packager (see [Packagers](#packagers)). A number with no fractional part is sent as an integer, and any other number as a 64-bit float, and the members of a map are sent in the map's own order.
 
-`serde_json` keeps the members of a map by their keys, whatever order they were written or arrived in. A program that needs that order turns on its feature `preserve_order`:
+`serde_json` keeps the members of a map sorted by key, whatever order they were written or received in. If you need the original order, enable its `preserve_order` feature:
 
 ```toml
 serde_json = { version = "1", features = ["preserve_order"] }
 ```
 
-`call(connection, action, payload)` waits for what the call comes to for as long as the connection lives: the core says the call again until the other side confirms it, and the other side runs it once. `call_within(connection, action, payload, timeout)` waits that long at most: then the error is `timeout`, and the call is not taken back: it may still arrive and run, and its answer is dropped. A call that waits when its connection ends is `gone`, with why, and a call on a connection that is over is `gone` at once.
+`call(connection, action, payload)` waits for the result for as long as the connection is open: the core resends the call until the other side acknowledges it, and the other side runs it once. `call_within(connection, action, payload, timeout)` waits at most `timeout`, and then returns the error `timeout`. The call is not cancelled: it may still arrive and run, and its reply is dropped. A call that is still waiting when its connection ends returns `gone`, with the reason, and a call on a connection that has already ended returns `gone` immediately.
 
-A call that does not come to a value ends with an `Error`: one of the codes, and a message for people, empty where there is none. It prints as `gone: left`, or as the code's word alone.
+A call that does not end with a value returns an `Error`: one of the codes, and a human-readable message, which is empty if there is none. It displays as `gone: left`, or as the code's name alone.
 
-| Code | In the frames | What it means |
+| Code | Number in the frames | Description |
 | --- | --- | --- |
-| `Ok` | 0 | A value: the call did not fail |
-| `Denied` | 1 | The host does not allow this caller this call, or does not let the visitor in |
-| `Unknown` | 2 | The side called has no such action |
-| `Failed` | 3 | The action failed or panicked, something could not be read, an answer did not fit a frame, or there was no place for one more visitor |
-| `Gone` | 4 | The connection is over: a side left, the name was taken back, the medium ended, or the other side does not know the connection |
+| `Ok` | 0 | The call succeeded and returned its result |
+| `Denied` | 1 | The host does not allow this caller to make this call, or rejected the visitor |
+| `Unknown` | 2 | The called side has no such action |
+| `Failed` | 3 | The action failed or panicked, something could not be read, a result did not fit in a frame, or there was no free slot for another visitor |
+| `Gone` | 4 | The connection has ended: a side left, the host unexposed the name, the medium ended, or the other side does not recognise the connection |
 | `Timeout` | 5 | The caller stopped waiting |
 
-An action refuses a call with an `Error` of its own, whose message reaches the caller; one whose code is `Ok` reaches it as `failed`. An action that panics answers `failed: the action panicked`, and the portal goes on. When `expose`, `enter` or `call` cannot do what was asked, the error is `failed`, and its message names the one cause, such as `failed: "greeter" is exposed already`. Bytes that are not one whole value, as a payload or as an answer, are `failed` too. Here a call of `heat` with 35 comes to `failed: the target is a number of degrees, 30 at most`:
+An action rejects a call by returning its own `Error`, whose message reaches the caller; an error whose code is `Ok` reaches the caller as `failed`. An action that panics replies `failed: the action panicked`, and the portal keeps running. When `expose`, `enter` or `call` cannot do what was asked, the error is `failed`, and its message names the single cause, such as `failed: "greeter" is already exposed`. Bytes that are not exactly one complete value, as a payload or as a result, are also `failed`. Here, a call to `heat` with 35 returns `failed: the target is a number of degrees, 30 at most`:
 
 ```rust
 use portals::{Code, Error, Exposing};
@@ -209,20 +211,20 @@ let thermostat = Exposing::new("thermostat").action("heat", |payload, _visitor| 
 
 ## The two sides
 
-The host exposes actions under a name with `expose(Exposing)`. An action is handed the payload and the `Visitor` who called: `name`, the name it entered; `who`, who the medium vouches for; and `connection`, its connection. `on_open` is told when a visitor has come in, and `on_close` when one is gone, and why, by anything but this side's own `leave` or `unexpose`. `call(visitor.connection, ...)` calls an action the visitor brought, `leave(visitor.connection)` ends its visit, and `unexpose(name)` takes the name back: its visitors get the ended frame.
+The host exposes actions under a name with `expose(Exposing)`. An action receives the payload and the `Visitor` that called: `name`, the name it entered; `who`, the sender's identity, as reported by the ether; and `connection`, its connection. `on_open` is called when a visitor's connection opens, and `on_close` when it ends, with the reason, unless this side ended it with `leave` or `unexpose`. `call(visitor.connection, ...)` calls an action that the visitor provides, `leave(visitor.connection)` ends its visit, and `unexpose(name)` removes the name: its visitors receive the ended frame.
 
-The visitor enters with `enter(Entering)`, or with a plain name. `enter` waits until the host lets the visitor in, and answers the connection. A visitor that is turned away gets the error of the answer: `denied` when it is not let in, and `gone` when nobody exposes the name there. `Entering::new(name)` takes, besides:
+The visitor enters with `enter(Entering)`, or with just a name. `enter` blocks until the host accepts the visitor, then returns the connection. A visitor that is rejected gets the error that the host sent: `denied` if the host does not accept it, and `gone` if nothing is exposed under that name on the other side. `Entering::new(name)` also accepts these options:
 
-| Option | What it is |
+| Option | Description |
 | --- | --- |
-| `.action(name, closure)` | An action this side brings for the host to call back. It is handed the payload, and what it gives is what the host's call comes to. A call to an action it did not bring is `unknown` |
-| `.timeout(duration)` | How long to wait to be let in: 10 seconds unless said. When it runs out, the visitor leaves, so that nothing of it stays on the other side, and the error is `timeout` |
-| `.link(n)` | The link of the ether to enter over: 1 unless said |
-| `.on_close(closure)` | Told when the visit is over, and why, by anything but this side's own `leave` |
+| `.action(name, closure)` | An action this side provides for the host to call back. The closure receives the payload, and its return value is the result of the host's call. A call to an action that this side does not provide gets the reply `unknown` |
+| `.timeout(duration)` | How long to wait to be accepted. Default: 10 seconds. When it expires, the visitor leaves, so that nothing of the visit remains on the other side, and the error is `timeout` |
+| `.link(n)` | The link of the ether to enter over. Default: 1 |
+| `.on_close(closure)` | Called when the visit ends, with the reason, unless this side ended it with `leave` |
 
-One thread turns a portal's loop. `run()` turns it until the ether is over, and `step(wait)` turns it once: it looks at the ether for at most `wait`, takes what arrived, sends what waits, and answers false once the ether is over. While `enter` and `call` wait, they turn the loop too, so what this side exposes keeps answering. The clock is the portal's own: once a second, whatever `wait` is, it ticks the core, so what the other side has not confirmed is said again and a quiet visitor is counted in seconds. A portal goes to another thread when its ether can, as all three ready ones can.
+One thread runs a portal's loop. `run()` runs it until the ether closes, and `step(wait)` runs one iteration: it polls the ether for at most `wait`, processes what arrived, sends what is pending, and returns false once the ether has closed. While `enter` and `call` wait, they run the loop too, so this side keeps replying to calls to the names it exposes. The portal has its own timer: once a second, whatever `wait` is, it ticks the core, so entries that the other side has not acknowledged are resent, and how long a visitor has been quiet is counted in seconds. A portal can move to another thread if its ether can, as all three built-in ethers can.
 
-The actions and the `on_` closures run inside the loop and are handed plain data: nothing they are given reaches the portal. A program calls into the portal between two turns. This host hands each visitor that comes in to its loop, which tells it where its order stands, with an action the visitor brought:
+The actions and the `on_` closures run inside the loop and receive plain data: nothing they receive gives access to the portal. Your code calls into the portal between two iterations. This host passes each visitor whose connection opens to its loop, which reports the order's progress to the visitor through an action that the visitor provides:
 
 ```rust,no_run
 use std::sync::mpsc;
@@ -252,7 +254,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-and this visitor, which starts that host as `./shop`, brings that action:
+and this visitor, which starts that host as `./shop`, provides that action:
 
 ```rust,no_run
 use std::process::Command;
@@ -281,23 +283,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## The ethers
 
-An ether carries the frames of a portal over a medium. Three are ready:
+An ether carries the frames of a portal over a medium. Three are built in:
 
-| Ether | What it reaches |
+| Ether | Connects to |
 | --- | --- |
-| `StreamEther::new(read, write)` | The other end of a stream of bytes that carries frames for this end alone: a pipe or a serial port |
-| `StreamEther::try_from(socket)` | The other end of a socket that carries frames for this end alone: a `TcpStream` or a `UnixStream` |
-| `StreamEther::stdio()` | Whoever started this program, over its standard input and output |
-| `ProgramEther::start(command)` | A program this side starts, over its standard input and output |
-| `LocalEther::new()` and `peer(who)` | Portals in one program, over a medium in memory |
+| `StreamEther::new(read, write)` | The other end of a byte stream that carries frames for this end only: a pipe or a serial port |
+| `StreamEther::try_from(socket)` | The other end of a socket that carries frames for this end only: a `TcpStream` or a `UnixStream` |
+| `StreamEther::stdio()` | The program that started this one, over its standard input and output |
+| `ProgramEther::start(command)` | A child process that this side starts, over its standard input and output |
+| `LocalEther::new()` and `peer(who)` | Portals in the same program, over a medium in memory |
 
 ### A stream
 
-A frame goes behind its length in two bytes, high byte first, as `write_frame` writes it and `read_frame` reads it, so a frame is 65,535 bytes at most. The stream is one link, `StreamEther::LINK`, which is 1. `who` is 0 unless the program says otherwise with `.who(n)`. A frame of no bytes is passed over. When the stream closes, what was half read is dropped, the link ends with `the stream closed`, and then the ether is over. A thread of the ether's own reads the frames, and ends when the stream does.
+Each frame is prefixed with its length as a 2-byte big-endian integer, as `write_frame` writes it and `read_frame` reads it, so the maximum frame size is 65,535 bytes. The stream is a single link, `StreamEther::LINK`, which is 1. `who` is 0 unless you set it with `.who(n)`. An empty frame is skipped. When the stream closes, a partially read frame is dropped, the link ends with `the stream closed`, and then the ether is closed. A separate thread owned by the ether reads the frames, and exits when the stream ends.
 
-`send` writes on the thread that turns the loop. A far side that stops reading while its pipe is full holds `send` up there, and `call_within` cannot time out meanwhile.
+`send` writes on the thread that runs the loop. If the other side stops reading while its pipe is full, `send` blocks that thread, and `call_within` cannot time out in the meantime.
 
-A socket is taken whole, with `StreamEther::try_from(socket)`, and the error is the socket's own. The ether shuts the socket down when it is dropped, with its portal, so the other side sees the stream close. An ether made with `new` from two handles of one socket does not: its reading thread holds a handle, and the socket stays open.
+`StreamEther::try_from(socket)` takes ownership of a socket, and any error it returns comes from the socket. The ether shuts the socket down when it is dropped, together with its portal, so the other side sees the stream close. An ether created with `new` from two handles of the same socket does not: its reading thread holds a handle, and the socket stays open.
 
 ```rust,no_run
 use std::net::TcpStream;
@@ -315,40 +317,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### A program this side starts
+### A child process
 
-`ProgramEther::start(command)` starts the program of a `std::process::Command` and speaks to it over its standard input and output, with the frames of the stream. The program writes nothing else on its standard output. What it writes on its standard error is passed on to this program's standard error, line by line as it comes. A program that cannot be started is the `io::Error` that `start` answers. When the program ends by itself, the link ends with the last line it wrote to its standard error, or with `the program went away` when it wrote none, and then the ether is over. When the ether is dropped, with its portal, the program's input ends, and a program that has not ended half a second later is ended; either way it is reaped before the drop returns.
+`ProgramEther::start(command)` starts the program of a `std::process::Command` and communicates with it over its standard input and output, with the same frames as a stream. The program must not write anything else to its standard output. Whatever it writes to its standard error is forwarded to this program's standard error, line by line as it arrives. If the program cannot be started, `start` returns an `io::Error`. When the program exits on its own, the link ends with the last line it wrote to its standard error, or with `the program exited` if it wrote none, and then the ether is closed. When the ether is dropped, together with its portal, the program's standard input is closed, and a program that has not exited half a second later is killed; either way it is reaped before the drop returns.
 
 ### A medium in memory
 
-`LocalEther::new()` is the first end of a new medium, and `peer(who)` gives another end, joined to the end it is asked of by a link of its own. An end numbers its links 1, 2, 3 and so on, in the order they were made, so a peer's link to the end that made it is 1. A frame from a peer arrives on its link from the `who` it was made with, and a frame to a peer arrives from 0. It loses nothing. An end that is dropped ends its link at the other end with `the other end went away`. An end is over once it has had links and every one of them is gone: a peer once the end that made it is gone, and the first end once it has had peers and every one of them is gone. So a host on the first end turns until the last of its visitors' ends is dropped, as in `local.rs`.
+`LocalEther::new()` creates the first end of a new medium, and `peer(who)` returns another end, connected to the end it is called on by a separate link. An end numbers its links 1, 2, 3 and so on, in the order they were created, so a peer's link to the end that created it is 1. A frame from a peer arrives on its link from the `who` the peer was created with, and a frame sent to a peer arrives from 0. It never loses a frame. An end that is dropped ends its link at the other end with `the other end closed`. An end is closed once it has had links and all of them have ended: a peer once the end that created it is gone, and the first end once it has had peers and all of them are gone. So a host on the first end runs until the last of its visitors' ends is dropped, as in `local.rs`.
 
-## An ether of your own
+## A custom ether
 
-An ether is a type that implements `Ether`, which is two functions:
+An ether is a type that implements the `Ether` trait, which has two methods:
 
-| Function | What it does |
+| Method | Description |
 | --- | --- |
-| `send(link, frame)` | Carries one frame out on a link. A frame it cannot send is lost |
-| `poll(wait)` | Looks at the medium, waiting at most `wait`, and answers what arrived |
+| `send(link, frame)` | Sends one frame on a link. A frame it cannot send is lost |
+| `poll(wait)` | Checks the medium, waiting at most `wait`, and returns what arrived |
 
-What `poll` answers, an `Arrived`:
+`poll` returns an `Arrived`:
 
-| `Arrived` | What it means |
+| `Arrived` | Description |
 | --- | --- |
 | `Nothing` | Nothing arrived in that time |
-| `Frame { link, who, frame }` | A whole frame arrived on a link, from who the medium vouches for, or 0 |
-| `Ended { link, why }` | A link is over, and why, in plain words: every connection on it is gone, with that reason |
-| `Over` | The medium is over: nothing arrives any more, and every connection is gone |
+| `Frame { link, who, frame }` | A whole frame arrived on a link. `who` is the sender's identity, as reported by the ether, or 0 if it identifies nobody |
+| `Ended { link, why }` | A link has ended, with a human-readable reason: every connection on it ends with `gone` and that reason |
+| `Over` | The medium has closed: nothing more arrives, and every connection is gone |
 
-What an ether promises:
+An ether guarantees the following:
 
 - A frame arrives whole, or not at all.
 - `send` has sent the frame, or copied it, before it returns.
-- `poll` answers within about `wait`.
-- A link that ended is said once. After `Over`, every `poll` answers `Over`.
+- `poll` returns within about `wait`.
+- A link that ended is reported once. After `Over`, every `poll` returns `Over`.
 
-A link carries the frames of this end alone: the core answers a frame of a connection it does not know with the ended frame. An ether whose medium can lose a frame needs nothing more for it: once a second the portal's clock says again what the other side has not confirmed. This one carries each frame as one datagram of a UDP socket joined to one other, so a frame larger than a datagram holds, a little under 64 KB, does not go:
+A link carries frames for this end only: the core responds with the ended frame to a frame of a connection it does not know. An ether whose medium can lose frames needs nothing extra for that: once a second, the portal's timer resends whatever the other side has not acknowledged. This one sends each frame as one datagram on a UDP socket connected to one other socket, so a frame larger than a datagram can hold, a little under 64 KB, cannot be sent:
 
 ```rust,no_run
 use std::net::UdpSocket;
@@ -357,8 +359,8 @@ use std::time::Duration;
 use portals::{Allow, Arrived, Ether, Exposing, Portal};
 use serde_json::json;
 
-/// An ether over a UDP socket joined to one other: each frame is one
-/// datagram, on link 1.
+/// An ether over a UDP socket connected to one other socket: each frame is
+/// one datagram, on link 1.
 struct UdpEther(UdpSocket);
 
 impl Ether for UdpEther {
@@ -367,7 +369,7 @@ impl Ether for UdpEther {
     }
 
     fn poll(&mut self, wait: Duration) -> Arrived {
-        // A socket cannot be asked to wait no time at all.
+        // A socket does not accept a read timeout of zero.
         let _ = self.0.set_read_timeout(Some(wait.max(Duration::from_millis(1))));
         let mut frame = vec![0; 65_535];
         match self.0.recv(&mut frame) {
@@ -394,42 +396,114 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Packagers
+
+A packager packs each frame into the form that its link carries, and unpacks what arrives on the link. Both ends of a link must use the same packager. Two packagers are built in, one for each form of a frame that the paradigm defines:
+
+| Packager | Description |
+| --- | --- |
+| `Cbor` | Packs a frame as CBOR bytes, the form that the core reads and writes. It is the default |
+| `Json` | Packs a frame as the UTF-8 bytes of its JSON text, such as `{"from":"sensor","to":"3a1aa6e23fe54021","sync":3,"queue":[{"index":40963,"reply":3,"payload":{"celsius":21}}]}` |
+
+Set the packager when you create the portal. Every frame of its ether goes through it:
+
+```rust,no_run
+use portals::{Json, Portal, StreamEther};
+
+let portal = Portal::new(StreamEther::stdio()).packager(Json);
+```
+
+Data that arrives and is not a frame is dropped. Payloads and results are the same whatever the packager: a `serde_json::Value` for your code, which travels inside the frame. A frame takes more bytes as text than as CBOR, and a stream carries at most 65,535 bytes in a frame: with `Json` on a stream, a frame whose text is longer than that cannot be sent, and the calls and replies in it never arrive.
+
+A custom packager is a type that implements the `Packager` trait, which has two methods:
+
+| Method | Description |
+| --- | --- |
+| `pack(frame)` | Packs an unpacked frame into the form that the link carries, or returns `None` if it cannot be packed |
+| `unpack(data)` | Unpacks data that arrived, or returns `None` if it is not a frame |
+
+The unpacked frame is a `serde_json::Value` in the shape that the paradigm defines: `{ from, to, sync, queue }` or `{ from, to, error }`, with the entries `{ index, call, payload }`, `{ index, reply, payload }` or `{ index, reply, error: { code, message } }`. A packager applies no rule of the paradigm and decides nothing about a frame: it only changes its form, and the core applies the rules. For a custom packager, the library converts each frame between that shape and the core's bytes, so the members of a map in a payload are in the order that a `serde_json::Value` keeps. This packager prefixes the JSON text of each frame:
+
+```rust,no_run
+use portals::{Json, Packager, Portal, StreamEther};
+use serde_json::Value;
+
+/// The JSON text of a frame, prefixed with `portals:`.
+struct Prefixed;
+
+impl Packager for Prefixed {
+    fn pack(&self, frame: &Value) -> Option<Vec<u8>> {
+        Some([b"portals:".as_slice(), &Json.pack(frame)?].concat())
+    }
+
+    fn unpack(&self, data: &[u8]) -> Option<Value> {
+        Json.unpack(data.strip_prefix(b"portals:")?)
+    }
+}
+
+let portal = Portal::new(StreamEther::stdio()).packager(Prefixed);
+```
+
+If you use `Core` directly, as in [Using the core directly](#using-the-core-directly), you apply the packager of each link yourself, with two functions: `unpack_frame(packager, data)` unpacks data that arrived into the frame that `arrive` takes, or returns `None` for data that is not a frame, and `pack_frame(packager, frame)` packs a frame that `sent` returned into the form that its link carries. So one core can serve links with different packagers. This loop carries the frames of a core over standard input and output as JSON text:
+
+```rust,no_run
+use std::io;
+
+use portals::{Core, Json, pack_frame, read_frame, unpack_frame, write_frame};
+
+fn carry(core: &mut Core) -> io::Result<()> {
+    let (mut input, mut output) = (io::stdin().lock(), io::stdout().lock());
+    while let Some(data) = read_frame(&mut input)? {
+        if let Some(frame) = unpack_frame(&Json, &data) {
+            core.arrive(1, 0, &frame);
+        }
+        core.flush();
+        for (_, frame) in core.sent() {
+            if let Some(text) = pack_frame(&Json, &frame) {
+                write_frame(&mut output, &text)?;
+            }
+        }
+    }
+    Ok(())
+}
+```
+
 ## Names and ids
 
-A name something is exposed under, or entered, is an id: 1 to 36 visible ASCII characters, each from `!` to `~`, so letters, digits and punctuation, with no space. `expose` and `enter` refuse any other name with `failed`, and the message says why. A name for people belongs in the description.
+A name that something is exposed under, or that is entered, must be an id: 1 to 36 visible ASCII characters, each from `!` to `~`, so letters, digits and punctuation, with no spaces. `expose` and `enter` reject any other name with `failed`, and the message explains why. A human-readable name belongs in the description.
 
-The actions given to `Exposing` are the ones the core knows: a call to any other name is answered `unknown` by the core and never reaches an action. Names that start with `@` are reserved: the core answers `@describe` itself, with the name, its description and its actions in the order they were given, as `greeter` answers it:
+The core knows only the actions given to `Exposing`: it replies `unknown` to a call to any other name, and that call never reaches an action. Names that start with `@` are reserved: the core replies to `@describe` itself, with the name, its description and its actions in the order they were added. This is the reply of `greeter`:
 
 ```json
 { "id": "greeter", "description": "says hello", "actions": { "hello": {} } }
 ```
 
-A program that reads this answer as a `serde_json::Value` finds the actions by their names instead, unless `preserve_order` is on. A host does not call a reserved name on a visitor: `call` refuses it.
+If you read this reply as a `serde_json::Value`, the actions are sorted by name instead, unless `preserve_order` is enabled. A host does not call a reserved name on a visitor: `call` rejects it.
 
 ## The limits
 
-They are fixed in the build, the same for every program that takes the crate, and `limits()` answers them:
+They are fixed at build time, are the same for every program that uses the crate, and `limits()` returns them:
 
 | Limit | Value |
 | --- | --- |
-| Names one core exposes at once | 32 |
-| Connections at once, hosted and entered together | 64 |
+| Names one core can expose at the same time | 32 |
+| Connections at the same time, hosted and entered combined | 64 |
 | The largest frame a core sends | 65,535 bytes |
-| A connection's calls and replies not confirmed yet | 65,535 bytes |
+| Unacknowledged calls and replies, per connection | 65,535 bytes |
 
-A value has to fit one frame: an answer that does not is `failed`, and a call that does not cannot be made. One core takes about 4.3 MB of memory, nearly all of it the room its 64 connections keep for calls and replies not confirmed yet. A visitor not heard for eight seconds is quiet, and gives its place to a new visitor when every place is taken.
+A value must fit in one frame: a result that does not fit is `failed`, and a call that does not fit cannot be made. One core uses about 4.3 MB of memory, nearly all of it the space its 64 connections reserve for unacknowledged calls and replies. A visitor not heard from for eight seconds is quiet, and gives up its slot to a new visitor when no slot is free.
 
-## The core alone
+## Using the core directly
 
-`Core` is the portals core alone, for a program that carries its frames itself: a portal stands on one. It does no input or output and has no thread of its own.
+`Core` is the portals core on its own, for when your code carries the frames itself; a portal is built on one. It does no input or output and has no thread of its own.
 
-- `arrive(link, who, frame)` hands it a frame that arrived whole, and answers what the frame came to, as events.
-- `flush()` makes a frame for each connection that has something to say, and `sent()` hands out every frame made, each with its link. The program writes them to their links.
-- `tick()` is its only clock. A program calls it about once a second: what the other side has not confirmed is said again at the next flush, and a visitor not heard for eight ticks is quiet.
-- `link_ended(link, why)` ends every connection on a link that is over, with `gone` and `why`.
-- Every call takes the core `&mut`, so it has one caller at a time, from any thread, and nothing the core calls back calls into it again: an action is answered by a closure that is handed no core.
+- `arrive(link, who, frame)` passes it a frame that arrived whole, and returns the resulting events.
+- `flush()` builds a frame for each connection that has something to send, and `sent()` returns every frame built, each with its link. Your code writes them to their links.
+- `tick()` is its only clock. Call it about once a second: entries that the other side has not acknowledged are resent at the next flush, and a visitor not heard from for eight ticks is quiet.
+- `link_ended(link, why)` ends every connection on a link that has ended, with `gone` and `why`.
+- Every method takes the core as `&mut`, so it has one caller at a time, from any thread, and no callback from the core calls into it again: an action is handled by a closure that does not receive the core.
 
-This program exposes `greeter` as the example `expose` does, with a core alone and frames on its standard input and output:
+This program exposes `greeter` like the `expose` example, with the core on its own and frames on its standard input and output:
 
 ```rust,no_run
 use std::io;
@@ -438,7 +512,7 @@ use portals::{Allow, Core, Exposed, pack, read_frame, write_frame};
 use serde_json::json;
 
 fn main() -> io::Result<()> {
-    let mut core = Core::new().expect("no memory for a core");
+    let mut core = Core::new().expect("out of memory: could not allocate the portals core");
     let greeter = Exposed {
         description: Some("says hello"),
         actions: &["hello"],
@@ -458,48 +532,48 @@ fn main() -> io::Result<()> {
 }
 ```
 
-| Call | What it does |
+| Method | Description |
 | --- | --- |
-| `Core::new()` | A core with nothing exposed and nothing entered, or `None` where there is no memory for one |
-| `expose(name, exposed, act)` | Exposes actions under a name: `act` answers each call to one of them, with the packed value or an `Error` |
-| `unexpose(name)` | Takes the name back: its visitors get the ended frame |
-| `enter(name, link)` | Enters a name another program exposes, and answers the connection. A call of the host into this visit is answered `unknown` |
-| `enter_with(name, link, act)` | Enters, and brings actions: `act` answers each call of the host into the visit |
-| `call(connection, action, payload)` | Calls an action with a packed payload, and answers the call's index |
+| `Core::new()` | Creates a core with nothing exposed and nothing entered, or returns `None` if there is not enough memory for one |
+| `expose(name, exposed, act)` | Exposes actions under a name: `act` handles each call to one of them, and returns the packed value or an `Error` |
+| `unexpose(name)` | Removes the name: its visitors receive the ended frame |
+| `enter(name, link)` | Enters a name that another program exposes, and returns the connection. A call from the host into this visit gets the reply `unknown` |
+| `enter_with(name, link, act)` | Enters, and provides actions: `act` handles each call from the host into the visit |
+| `call(connection, action, payload)` | Calls an action with a packed payload, and returns the call's index |
 | `leave(connection)` | Ends a connection from this side |
-| `arrive(link, who, frame)` | A frame arrived |
-| `link_ended(link, why)` | A link is over |
-| `flush()`, `sent()`, `tick()` | As above |
+| `arrive(link, who, frame)` | Handles a frame that arrived |
+| `link_ended(link, why)` | Handles a link that has ended |
+| `flush()`, `sent()`, `tick()` | As described above |
 
-What `arrive` and `link_ended` answer:
+The events that `arrive` and `link_ended` return:
 
-| Event | What it means |
+| Event | Description |
 | --- | --- |
-| `Event::Open` | A visitor came into a name this side exposes, or a name this side entered let it in |
-| `Event::Close` | A connection is over, with the error it ended with, or this side's entering was turned away |
-| `Event::Reply` | A call of this side ended: the index `call` answered, and the packed value or the error |
+| `Event::Open` | A visitor entered a name this side exposes, or the host of a name this side entered accepted it |
+| `Event::Close` | A connection has ended, with the error it ended with, or this side's attempt to enter was rejected |
+| `Event::Reply` | A call made by this side has ended: the index that `call` returned, and the packed value or the error |
 
-This side is not told of an end it made itself, with `leave` or `unexpose`. A payload and an answer go packed: `pack` turns a `serde_json::Value` into its CBOR bytes, and `unpack` reads them back, or answers `None` for bytes that are not one whole value. A visitor takes a call of the host as it comes, also while calls of its own wait to be confirmed, and then its answer may find no room: the core keeps it, and says it after the host has confirmed, once.
+This side gets no event for an end that it caused itself with `leave` or `unexpose`. Payloads and results are passed packed: `pack` turns a `serde_json::Value` into its CBOR bytes, and `unpack` reads them back, or returns `None` for bytes that are not exactly one complete value. A visitor accepts a call from the host as soon as it arrives, even while its own calls are waiting to be acknowledged, and then its reply may not fit in the queue: the core keeps the reply, and sends it once, as soon as the host's acknowledgements have freed enough room in the queue.
 
 ## An env
 
-An env is the standard type of what is exposed: it holds properties by name, read with `get`, written with `set`, called with `call`, and described by `schema`. It says `"type": "env"` in what it answers to `@describe`, and lists no actions there. A path is a list of names from the env down, and `[]` is the env itself.
+An env is the standard type for something exposed under a name: it holds properties by name, which are read with `get`, written with `set`, called with `call`, and described by `schema`. Its reply to `@describe` contains `"type": "env"` and lists no actions. A path is a list of names from the env downwards, and `[]` is the env itself.
 
-| Action | It takes | It answers |
+| Action | Payload | Returns |
 | --- | --- | --- |
-| `schema` | nothing | What the env holds, as one node |
-| `get` | a path | The value there |
+| `schema` | nothing | The env's structure, as one node |
+| `get` | a path | The value at that path |
 | `set` | `[path, value]` | Nothing |
-| `call` | `[path]` or `[path, payload]` | What the function gives, or nothing |
+| `call` | `[path]` or `[path, payload]` | The function's result, or nothing |
 
 The schema is one node, for the env itself. A node has:
 
-| Key | What it is |
+| Key | Description |
 | --- | --- |
 | `key` | Its name among its siblings, in every node of a `children` list |
-| `type` | `number`, `string`, `boolean`, `function`, or `object` for what has properties of its own |
-| `meta` | What else is said of it: a `description`, a `unit`, `writable` as `true` when `set` takes a value there, and for a function its `input` and `output`, each a node. Left out when nothing is |
-| `children` | With `object`: its properties as a list, in order, each a node |
+| `type` | `number`, `string`, `boolean`, `function`, or `object` for a node that has its own properties |
+| `meta` | Additional information: a `description`, a `unit`, `writable` set to `true` if `set` accepts a value there, and for a function its `input` and `output`, each a node. Omitted if there is none |
+| `children` | For `object`: its properties as a list, in order, each a node |
 
 A thermostat with a temperature to read and a target to set has this schema:
 
@@ -510,38 +584,39 @@ A thermostat with a temperature to read and a target to set has this schema:
 ] }
 ```
 
-The library has no helper for an env yet, and checks nothing of one: `.kind("env")` only says the type. A program exposes an env with `.kind("env")` and the four actions and no other, and answers each in its action. `@describe` lists no actions of a type, so an action beside the four would be one that no visitor is told of. A program calls an env with the four actions, such as `call(thermostat, "get", Some(json!(["target"])))`.
+The library has no helper for an env, and does not check one: `.kind("env")` only sets the type. To expose an env, use `.kind("env")` with the four actions and no others, and implement each one in its action. `@describe` lists no actions for a name that has a type, so no visitor would learn of an action other than the four. To use an env, call its four actions, such as `call(thermostat, "get", Some(json!(["target"])))`.
 
-## What it does not do yet
+## Limitations
 
-- Answering a call later: an action answers each call before the loop goes on.
-- A medium shared with other ends, such as a bus: each link carries the frames of this end alone.
-- Ready ethers for Bluetooth or HTTP.
-- An async runtime: one thread turns a portal.
-- A helper for the env.
-- Windows.
+- No deferred replies: an action replies to each call before the loop continues.
+- No support for a medium shared with other ends, such as a bus: each link carries frames for this end only.
+- No built-in ethers for Bluetooth or HTTP.
+- No async support: one thread runs a portal.
+- No helper for the env.
+- No Windows support.
 
 ## Building and testing
 
-In a clone with its submodule:
+In a clone with its submodule checked out, and with the paradigm's repository beside it:
 
 ```sh
+git clone https://github.com/ceil-portals/portals-paradigm ../portals-paradigm
 cargo build
 cargo test
 ```
 
-`cargo test` builds both crates and the examples, runs the tests, which start the examples as programs, and compiles the Rust of this README.
+`cargo test` builds both crates and the examples, runs the tests, which start the examples as separate processes, and compiles the Rust code in this README. The packagers are tested against the paradigm's test cases, which the tests read from `../portals-paradigm`, or from the folder set in the environment variable `PARADIGM`.
 
 ## Platforms
 
-macOS and Linux. The core takes its random bits from the system, with `getentropy`.
+macOS and Linux. The core gets its random bits from the operating system, through `getentropy`.
 
 ## The frames
 
-The portals core in C, built into the crate, complies with CEIL Portals, version 1. Its packager writes frames as CBOR, so the other side of a connection packs them the same way.
+The portals core in C, compiled into the crate, complies with CEIL Portals, version 1. It reads and writes frames as CBOR, and the packager of a portal packs them into the form that its link carries, as CBOR or as JSON text: the other end of the link must pack them the same way.
 
 ## Licence
 
-MIT, in [LICENSE](LICENSE). Every source file says so in its first two lines.
+MIT, see [LICENSE](LICENSE). Every source file states this in its first two lines.
 
-The licence does not give the name CEIL Portals, a trademark of ceil.dev. [The paradigm's `TRADEMARK.md`](https://github.com/ceil-portals/portals-paradigm/blob/main/TRADEMARK.md) says when a program may say it complies with CEIL Portals.
+The licence does not grant the right to use the name CEIL Portals, a trademark of ceil.dev. [The paradigm's `TRADEMARK.md`](https://github.com/ceil-portals/portals-paradigm/blob/main/TRADEMARK.md) explains when a program may state that it complies with CEIL Portals.

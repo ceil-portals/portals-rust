@@ -22,6 +22,11 @@ jobs:
         with:
           submodules: recursive
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # The packagers are held to the paradigm's cases, which are in a repository of their own.
+      - name: Fetch the paradigm
+        run: git clone --depth 1 https://github.com/ceil-portals/portals-paradigm.git "$RUNNER_TEMP/portals-paradigm"
       - run: cargo test --workspace --locked
+        env:
+          PARADIGM: ${{ runner.temp }}/portals-paradigm
       # What a release uploads: each crate packed, and built from its own tarball, and nothing sent.
       - run: cargo package --workspace --locked

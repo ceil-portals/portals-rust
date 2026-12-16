@@ -1,13 +1,13 @@
 # portals-sys
 
-The portals core in C, built into the crate, and the plain functions over it. The crate [`portals`](https://crates.io/crates/portals) is them made safe: a program takes that one, and needs nothing of this one.
+The portals core in C, compiled into the crate, and raw FFI bindings to it. The [`portals`](https://crates.io/crates/portals) crate is the safe wrapper around them: add that crate to your project, and you never need to use this one directly.
 
-The build compiles the core's files with the limits the crate fixes: 32 names, 64 connections, and frames and queues of 65,535 bytes. A program that uses the crate cannot change them. It needs a C compiler beside cargo.
+The build compiles the core's source files with the limits that the crate sets: 32 names, 64 connections, and frames and queues of 65,535 bytes. You cannot change them. Building it requires a C compiler alongside cargo.
 
-The core is [the portals library in C](https://github.com/ceil-portals/portals-c). The crate lives in [the repository of portals in Rust](https://github.com/ceil-portals/portals-rust), whose README says the rest.
+The core is [the portals library in C](https://github.com/ceil-portals/portals-c). The crate is developed in [the repository of portals in Rust](https://github.com/ceil-portals/portals-rust), whose README documents the rest.
 
 ## Licence
 
-MIT, in [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
 
-The licence does not give the name CEIL Portals, a trademark of ceil.dev. [The paradigm's `TRADEMARK.md`](https://github.com/ceil-portals/portals-paradigm/blob/main/TRADEMARK.md) says when a program may say it complies with CEIL Portals.
+The licence does not grant the right to use the name CEIL Portals, a trademark of ceil.dev. [The paradigm's `TRADEMARK.md`](https://github.com/ceil-portals/portals-paradigm/blob/main/TRADEMARK.md) explains when a program may state that it complies with CEIL Portals.

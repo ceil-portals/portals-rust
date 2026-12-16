@@ -1,28 +1,39 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! **A frame on a pipe**: behind its length in two bytes, high byte first, so
-//! a frame is 65,535 bytes at most. Every portals pipe carries its frames this
-//! way, the stream ether of the C library too.
+//! Frames on a pipe.
+//!
+//! Each frame is prefixed with its length as a 2-byte big-endian integer, so
+//! the maximum frame size is 65,535 bytes. Every portals pipe carries its
+//! frames this way, including the stream ether of the C library.
 
 use std::io::{self, ErrorKind, Read, Write};
 
-/// **Writes one frame** to `to`, behind its length, and flushes `to`, so the
-/// frame leaves now. A frame of more than 65,535 bytes is refused with
-/// [`ErrorKind::InvalidInput`], and nothing of it is written.
+/// Writes one frame to `to`, prefixed with its length, and flushes `to`, so
+/// that the frame is sent immediately.
+///
+/// # Errors
+///
+/// Returns an error of kind [`ErrorKind::InvalidInput`] for a frame of more
+/// than 65,535 bytes, and writes nothing of it. Returns the writer's own error
+/// if writing or flushing fails.
 pub fn write_frame<W: Write + ?Sized>(to: &mut W, frame: &[u8]) -> io::Result<()> {
     let Ok(length) = u16::try_from(frame.len()) else {
-        let refused = "a frame is 65,535 bytes at most";
+        let refused = "a frame must be at most 65,535 bytes";
         return Err(io::Error::new(ErrorKind::InvalidInput, refused));
     };
     to.write_all(&[&length.to_be_bytes()[..], frame].concat())?;
     to.flush()
 }
 
-/// **Reads the next frame** off `from`, whole, which may be of no bytes.
-/// `None` where the stream ended between two frames. Refused with
-/// [`ErrorKind::UnexpectedEof`] where it ended in the middle of one, and with
-/// the stream's own error where it failed.
+/// Reads the next whole frame from `from`, which may be empty.
+///
+/// Returns `None` if the stream ended between two frames.
+///
+/// # Errors
+///
+/// Returns an error of kind [`ErrorKind::UnexpectedEof`] if the stream ended
+/// in the middle of a frame, and the stream's own error if reading failed.
 pub fn read_frame<R: Read + ?Sized>(from: &mut R) -> io::Result<Option<Vec<u8>>> {
     let mut length = [0; 2];
     loop {

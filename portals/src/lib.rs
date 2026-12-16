@@ -1,34 +1,44 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! **Portals: one program calls the actions of another by name.**
+//! Portals lets one compute environment reach another: a browser page, a
+//! server, a phone app, a microcontroller. One side exposes actions under a
+//! name, and the other enters that name and calls them.
 //!
-//! A program exposes actions under a name ([`Portal::expose`]); a visitor
-//! enters that name ([`Portal::enter`]) and calls them ([`Portal::call`]),
-//! and each call ends with a value or an [`Error`]. A visitor may bring
-//! actions of its own for the host to call back ([`Entering::action`]). It
+//! The host exposes actions with [`Portal::expose`]; a visitor enters the
+//! name with [`Portal::enter`] and calls the actions with [`Portal::call`].
+//! Each call returns a value or an [`Error`]. A visitor can also provide its
+//! own actions for the host to call back ([`Entering::action`]). This crate
 //! speaks version 1 of the portals frames.
 //!
-//! **A [`Portal`] is a core on an ether.** The ether carries the frames over
-//! a medium: [`StreamEther`] over a stream of bytes such as a pipe, a serial
-//! port or a socket, [`ProgramEther`] over a program this side starts,
-//! [`LocalEther`] in memory, or an ether of the program's own ([`Ether`]).
-//! One thread turns a portal's loop ([`Portal::run`], [`Portal::step`]), and
-//! the actions run inside it.
+//! A [`Portal`] is a core on an ether. The ether carries the frames over a
+//! medium: [`StreamEther`] over a byte stream such as a pipe, a serial port
+//! or a socket, [`ProgramEther`] over a child process that this side starts,
+//! [`LocalEther`] in memory, or a custom ether ([`Ether`]). One thread runs a
+//! portal's loop ([`Portal::run`], [`Portal::step`]), and the actions run
+//! inside it.
 //!
-//! **Nobody gets in unless the program says so**: see [`Allow`].
+//! A packager packs each frame into the form that its link carries, and
+//! unpacks what arrives ([`Packager`]): [`Cbor`], the paradigm's bytes,
+//! which is a portal's default, and which [`Portal::packager`] replaces;
+//! [`Json`], the paradigm's text; or a custom one.
 //!
-//! **[`Core`] is the portals core alone**, for a program that carries its
-//! frames itself: the portals core in C, which the crate `portals-sys` builds
-//! in, made safe. A portal stands on one. It does no input or output and has
-//! no thread: the program hands it every frame that arrived
-//! ([`Core::arrive`]), lets it send ([`Core::flush`]) and takes the frames it
-//! made ([`Core::sent`]), and tells it that time passed ([`Core::tick`]).
-//! Every call takes the core `&mut`, so whoever holds it is its one caller,
-//! and nothing the core calls back calls into it again: an action is answered
-//! by a closure that is handed no core.
+//! No visitor is accepted unless the application allows it: see [`Allow`].
 //!
-//! A payload is a CBOR value: [`pack`] and [`unpack`] turn a JSON value into
+//! [`Core`] is the portals core on its own, for an application that carries
+//! its frames itself. It is a safe wrapper around the portals core in C,
+//! which the `portals-sys` crate compiles in, and a portal is built on one.
+//! It does no input or output and has no thread: the application passes it
+//! every frame that arrived ([`Core::arrive`]), lets it send
+//! ([`Core::flush`]), collects the frames it built ([`Core::sent`]), and
+//! tells it that time has passed ([`Core::tick`]). Its frames are bytes, as
+//! [`Cbor`] packs them, and [`unpack_frame`] and [`pack_frame`] apply the
+//! packager of a link to each frame. Every method takes the core as `&mut`,
+//! so whoever holds it is its only caller, and no callback from the core
+//! calls into it again: an action is handled by a closure that does not
+//! receive the core.
+//!
+//! A payload is a CBOR value: [`pack`] and [`unpack`] convert a JSON value to
 //! its bytes and back. [`write_frame`] and [`read_frame`] carry frames over a
 //! pipe.
 
@@ -43,37 +53,41 @@ use serde_json::Value;
 
 mod ether;
 mod frame;
+mod packager;
 mod portal;
 mod value;
 
 pub use ether::{Arrived, Ether, LocalEther, ProgramEther, StreamEther};
 pub use frame::{read_frame, write_frame};
+pub use packager::{Cbor, Json, Packager, pack_frame, unpack_frame};
 pub use portal::{Entering, Exposing, Portal, Visitor};
 pub use value::{pack, unpack};
 
-/// How a call ends, and why a connection is over: the six codes of the
-/// frames, each with its number there.
+/// The outcome of a call, or the reason a connection ended.
+///
+/// These are the six codes of the frames, each with its number on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Code {
-    /// A value: the call did not fail.
+    /// The call succeeded and returned its result.
     Ok = 0,
-    /// The host does not allow this caller this call, or does not let the
-    /// visitor in.
+    /// The host does not allow this caller to make this call, or rejected the
+    /// visitor.
     Denied = 1,
-    /// The side called has no such action.
+    /// The called side has no such action.
     Unknown = 2,
-    /// The action failed, something could not be read, or there was no room.
+    /// The action failed, something could not be read, or there was not
+    /// enough space.
     Failed = 3,
-    /// The other side left, took the name back, has no number left, or does
-    /// not know the connection.
+    /// The other side left, unexposed the name, ran out of entry numbers, or
+    /// does not recognise the connection.
     Gone = 4,
     /// The caller stopped waiting.
     Timeout = 5,
 }
 
 impl Code {
-    /// The code a number of the frames is. A number that is none of the six
-    /// reads as failed.
+    /// Returns the code for a number from the frames. A number that is not
+    /// one of the six is read as failed.
     fn of(number: u32) -> Code {
         match number {
             0 => Code::Ok,
@@ -87,7 +101,7 @@ impl Code {
 }
 
 impl fmt::Display for Code {
-    /// The code's word: `ok`, `denied`, `unknown`, `failed`, `gone` or
+    /// Writes the code's name: `ok`, `denied`, `unknown`, `failed`, `gone` or
     /// `timeout`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -101,8 +115,11 @@ impl fmt::Display for Code {
     }
 }
 
-/// How a call ended without a value, or why a connection is over: its code,
-/// and a message for people, empty where there is none.
+/// The error a call ended with instead of a value, or the reason a connection
+/// ended.
+///
+/// It holds a code and a human-readable message, which is empty if there is
+/// none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     pub code: Code,
@@ -110,7 +127,7 @@ pub struct Error {
 }
 
 impl From<Code> for Error {
-    /// The code, with no message.
+    /// Returns an error with this code and no message.
     fn from(code: Code) -> Error {
         Error {
             code,
@@ -120,7 +137,7 @@ impl From<Code> for Error {
 }
 
 impl fmt::Display for Error {
-    /// The code's word, and the message after it where there is one:
+    /// Writes the code's name, followed by the message if there is one:
     /// `gone: left`, or `gone`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.message.is_empty() {
@@ -133,83 +150,89 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// What [`Allow::If`] asks: may `who` make a call of `action`.
+/// The closure of [`Allow::If`]: returns whether `who` may call `action`.
 type Asked = Box<dyn FnMut(u32, &str) -> bool + Send>;
 
-/// **Who may call the actions of a name.** Nobody, unless the program says
-/// so.
+/// Who may call the actions of a name.
+///
+/// The default is [`Allow::Nobody`].
 #[derive(Default)]
 pub enum Allow {
-    /// Nobody: a visitor that enters gets the ended frame with
+    /// Nobody is allowed: a visitor that enters receives the ended frame with
     /// [`Code::Denied`].
     #[default]
     Nobody,
-    /// Everyone, named on purpose.
+    /// Everyone is allowed. This must be chosen explicitly.
     Everyone,
-    /// Whom the closure lets in. It is asked with who the medium vouches for
-    /// and the action, each time a call into the name arrives, `@enter`
-    /// first, and a call it refuses is answered [`Code::Denied`]. The other
-    /// side says a call again until this side has taken it, so the closure
-    /// may be asked more than once for a call that runs once: it decides, and
-    /// does nothing else. One that panics lets nobody in.
+    /// Whoever the closure allows.
+    ///
+    /// The closure is called with the sender's identity, as reported by the
+    /// ether, and the action, each time a call to the name arrives, starting
+    /// with `@enter`, and a call it rejects gets [`Code::Denied`]. The other
+    /// side resends a call until this side acknowledges it, so the closure may
+    /// be called more than once for a call that runs only once: it must make
+    /// the decision and do nothing else. If the closure panics, the call is
+    /// denied.
     If(Asked),
 }
 
-/// **What a name exposes**, besides the closure that answers its actions.
+/// What a name exposes, apart from the closure that handles its actions.
 #[derive(Default)]
 pub struct Exposed<'a> {
-    /// What it is, in words. `@describe` says it, or an empty text.
+    /// A human-readable description. `@describe` reports it, or an empty
+    /// string if there is none.
     pub description: Option<&'a str>,
-    /// Its type, such as `env`: `@describe` then says the type and lists no
-    /// actions.
+    /// Its type, such as `env`. If it is set, `@describe` reports the type
+    /// and lists no actions.
     pub kind: Option<&'a str>,
-    /// The names of its actions. `@describe` lists them when there is no
-    /// type, and the core answers a call to any other name
-    /// [`Code::Unknown`].
+    /// The names of its actions. `@describe` lists them if there is no type,
+    /// and the core replies [`Code::Unknown`] to a call to any other name.
     pub actions: &'a [&'a str],
     /// Who may call them.
     pub allow: Allow,
 }
 
-/// **A call into a name this side exposes, or of a host into a visit of this
-/// side**, as the closure that answers it is handed it.
+/// A call to a name this side exposes, or from a host into a visit of this
+/// side, as passed to the closure that handles it.
 #[derive(Clone, Copy, Debug)]
 pub struct Call<'a> {
     /// The name it is exposed under, or the name the visit entered.
     pub name: &'a str,
-    /// The action called: one of the name's actions, or the one the host
-    /// names.
+    /// The action called: one of the name's actions, or the action that the
+    /// host called.
     pub action: &'a str,
-    /// Who the medium vouches for, or 0; 0 in a call of the host into a
-    /// visit.
+    /// The sender's identity, as reported by the ether, or 0 if the ether
+    /// identifies nobody. It is always 0 in a call from the host into a visit.
     pub who: u32,
-    /// Which connection called: the visitor's, as [`Event::Open`] named it,
-    /// or the visit's, as [`Core::enter_with`] answered it.
+    /// The connection the call came on: the visitor's, as [`Event::Open`]
+    /// reported it, or the visit's, as [`Core::enter_with`] returned it.
     pub connection: u32,
-    /// The payload, packed. Empty: none.
+    /// The packed payload, or empty if there is none.
     pub payload: &'a [u8],
 }
 
-/// One thing the core tells its caller.
+/// An event that the core reports to its caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// A visitor came into a name this side exposes, or a name this side
-    /// entered let it in. `who` is who the medium vouches for, 0 on a visit.
+    /// A visitor entered a name this side exposes, or the host of a name this
+    /// side entered accepted it. `who` is the sender's identity, as reported
+    /// by the ether, and 0 on a visit.
     Open {
         connection: u32,
         name: String,
         who: u32,
     },
-    /// A connection is over, and this side did not end it, or this side's
-    /// entering was turned away.
+    /// A connection ended and this side did not end it, or this side's
+    /// attempt to enter was rejected.
     Close {
         connection: u32,
         name: String,
         who: u32,
         error: Error,
     },
-    /// A call of this side ended: with a packed value (`None`: with
-    /// nothing), or with an error. `index` is what [`Core::call`] answered.
+    /// A call made by this side ended, with a packed value (`None` for no
+    /// value) or with an error. `index` is the index that [`Core::call`]
+    /// returned.
     Reply {
         connection: u32,
         index: u32,
@@ -217,21 +240,24 @@ pub enum Event {
     },
 }
 
-/// The limits the crate's core was built with. They are fixed in the build: a
-/// program cannot change them.
+/// The limits the crate's core was built with.
+///
+/// They are fixed at build time: an application cannot change them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Names one core exposes at once.
+    /// The number of names one core can expose at the same time.
     pub names: usize,
-    /// Connections at once, hosted and entered together.
+    /// The number of connections at the same time, hosted and entered
+    /// combined.
     pub connections: usize,
     /// The largest frame a core sends, in bytes.
     pub frame: usize,
-    /// The bytes of a connection's calls and replies not confirmed yet.
+    /// The bytes that a connection's unacknowledged calls and replies may
+    /// take.
     pub queue: usize,
 }
 
-/// The limits the crate's core was built with.
+/// Returns the limits the crate's core was built with.
 pub fn limits() -> Limits {
     let built = sys::portals_sys_limits();
     Limits {
@@ -242,33 +268,37 @@ pub fn limits() -> Limits {
     }
 }
 
-/// What answers the actions of one name, or the calls into one visit.
+/// The closure that handles the actions of one name, or the calls into one
+/// visit.
 type Act = Box<dyn FnMut(Call<'_>) -> Result<Vec<u8>, Error> + Send>;
 
-/// What the core hands back while it is at work, kept until its caller takes
-/// it.
+/// What the core passes back while it is busy, kept until its caller
+/// collects it.
 #[derive(Default)]
 struct Hooks {
-    /// Every frame sent and not yet taken, each with its link.
+    /// Every frame sent that the caller has not collected, each with its link.
     sent: Vec<(u32, Vec<u8>)>,
-    /// Every event told and not yet taken.
+    /// Every event reported that the caller has not collected.
     events: Vec<Event>,
-    /// Who may call the actions of each name exposed, and what answers them,
-    /// by the name.
+    /// For each exposed name, who may call its actions and the closure that
+    /// handles them, keyed by the name.
     exposed: HashMap<String, (Allow, Act)>,
-    /// What answers the calls into each visit of this side, by the
-    /// connection.
+    /// The closure that handles the calls into each visit of this side, keyed
+    /// by the connection.
     visits: HashMap<u32, Act>,
-    /// Every answer to a call into a visit that the core has not taken yet:
-    /// the connection, the call's index, and the code and the answer as
-    /// `answer` gives them.
+    /// Every reply to a call into a visit that the core has not accepted yet:
+    /// the connection, the call's index, and the code and the reply bytes as
+    /// `answer` returns them.
     kept: Vec<(u32, u32, Code, Vec<u8>)>,
 }
 
-/// What `act` answers `call` with, as the core takes an answer: the code, and
-/// the packed value or the message as a packed text. With no `act` the call
-/// is unknown. An `act` that panics answers failed, with the message
-/// `the action panicked`, and an error whose code is ok is failed.
+/// Calls `act` with `call`, and returns the reply in the form the core
+/// accepts: the code, and the packed value or the message as a packed
+/// string.
+///
+/// Without an `act`, the call is unknown. An `act` that panics replies
+/// failed, with the message `the action panicked`, and an error whose code is
+/// ok becomes failed.
 fn answer(act: Option<&mut Act>, call: Call<'_>) -> (Code, Vec<u8>) {
     let answer = match act {
         Some(act) => catch_unwind(AssertUnwindSafe(|| act(call))).unwrap_or_else(|_| {
@@ -292,36 +322,64 @@ fn answer(act: Option<&mut Act>, call: Call<'_>) -> (Code, Vec<u8>) {
     }
 }
 
-/// The bytes C names by a pointer and a length; none where the pointer is
-/// null.
+/// Returns the bytes that C passes as a pointer and a length, or no bytes if
+/// the pointer is null.
 ///
 /// # Safety
-/// A pointer that is not null names `length` bytes that stay as they are for
-/// `'a`.
+/// A pointer that is not null must point to `length` bytes that stay
+/// unchanged for `'a`.
 unsafe fn bytes<'a>(at: *const u8, length: usize) -> &'a [u8] {
     if at.is_null() {
         &[]
     } else {
-        // SAFETY: the caller's.
+        // SAFETY: guaranteed by the caller.
         unsafe { std::slice::from_raw_parts(at, length) }
     }
 }
 
-/// A frame leaves: it is copied out of the core's own buffer and kept.
+/// Converts a frame between JSON text and the bytes that the core reads.
+///
+/// `convert` is one of the shim's two conversion functions. The result is
+/// written into a buffer of `capacity` bytes, which holds any result. Returns
+/// `None` if the input cannot be converted to the other form.
+fn converted(
+    convert: unsafe extern "C" fn(*const u8, usize, *mut u8, usize, *mut usize) -> bool,
+    input: &[u8],
+    capacity: usize,
+) -> Option<Vec<u8>> {
+    let (mut output, mut length) = (vec![0; capacity], 0);
+    // SAFETY: the conversion reads `input` and writes at most `capacity`
+    // bytes into `output` before it returns, and it uses no core.
+    let ok = unsafe {
+        convert(
+            input.as_ptr(),
+            input.len(),
+            output.as_mut_ptr(),
+            capacity,
+            &mut length,
+        )
+    };
+    output.truncate(length);
+    (ok && length <= capacity).then_some(output)
+}
+
+/// Called when a frame leaves: copies it out of the core's own buffer and
+/// keeps it.
 ///
 /// # Safety
-/// Called by the core alone, with the hooks it was made with.
+/// Only the core may call it, with the hooks the core was created with.
 unsafe extern "C" fn send(context: *mut c_void, link: u32, frame: *const u8, length: usize) {
-    // SAFETY: the core is at work, so its caller holds it `&mut` and nothing
+    // SAFETY: the core is busy, so its caller holds it `&mut` and nothing
     // else reaches its hooks; the frame is the core's buffer for this call.
     let (hooks, frame) = unsafe { (&mut *context.cast::<Hooks>(), bytes(frame, length)) };
     hooks.sent.push((link, frame.to_vec()));
 }
 
-/// May `who` call `action` of `name`: as the name's [`Allow`] says.
+/// Returns whether `who` may call `action` of `name`, as the name's [`Allow`]
+/// decides.
 ///
 /// # Safety
-/// Called by the core alone, with the hooks it was made with.
+/// Only the core may call it, with the hooks the core was created with.
 unsafe extern "C" fn allow(
     context: *mut c_void,
     name: *const u8,
@@ -330,8 +388,8 @@ unsafe extern "C" fn allow(
     action: *const u8,
     action_length: usize,
 ) -> bool {
-    // SAFETY: as in `send`; the name and the action stay where they are for
-    // this call.
+    // SAFETY: as in `send`; the name and the action stay valid for the
+    // duration of this call.
     let (hooks, name, action) = unsafe {
         (
             &mut *context.cast::<Hooks>(),
@@ -348,14 +406,15 @@ unsafe extern "C" fn allow(
     }
 }
 
-/// `who` calls `action` of `name` on `connection`. An answer that fits the
-/// room is written there; its length is said either way, and one longer than
-/// the room is what the core answers failed for. A closure that panics
-/// answers failed, with the message `the action panicked`, and the core goes
-/// on.
+/// Handles a call by `who` to `action` of `name` on `connection`.
+///
+/// A reply that fits in `room` is written there. Its length is stored either
+/// way, and the core replies failed to a call whose reply is longer than
+/// `capacity`. A closure that panics replies failed, with the message
+/// `the action panicked`, and the core keeps running.
 ///
 /// # Safety
-/// Called by the core alone, with the hooks it was made with.
+/// Only the core may call it, with the hooks the core was created with.
 unsafe extern "C" fn act(
     context: *mut c_void,
     name: *const u8,
@@ -370,8 +429,8 @@ unsafe extern "C" fn act(
     capacity: usize,
     length: *mut usize,
 ) -> u32 {
-    // SAFETY: as in `send`; the name, the action and the payload stay where
-    // they are for this call.
+    // SAFETY: as in `send`; the name, the action and the payload stay valid
+    // for the duration of this call.
     let (hooks, name, action, payload) = unsafe {
         (
             &mut *context.cast::<Hooks>(),
@@ -388,7 +447,7 @@ unsafe extern "C" fn act(
         payload,
     };
     let (code, written) = answer(hooks.exposed.get_mut(call.name).map(|(_, act)| act), call);
-    // SAFETY: the room holds `capacity` bytes, and `length` is the core's own
+    // SAFETY: `room` holds `capacity` bytes, and `length` belongs to the core
     // for this call.
     unsafe {
         if written.len() <= capacity {
@@ -399,12 +458,13 @@ unsafe extern "C" fn act(
     code as u32
 }
 
-/// One thing happened: it is copied out of the frame and kept. A call of the
-/// host into a visit is answered by the visit's closure, and the answer is
-/// kept until the core takes it.
+/// Handles an event: copies it out of the frame and keeps it.
+///
+/// A call from the host into a visit is handled by the visit's closure, and
+/// the reply is kept until the core accepts it.
 ///
 /// # Safety
-/// Called by the core alone, with the hooks it was made with.
+/// Only the core may call it, with the hooks the core was created with.
 unsafe extern "C" fn told(
     context: *mut c_void,
     kind: u32,
@@ -419,8 +479,8 @@ unsafe extern "C" fn told(
     body: *const u8,
     body_length: usize,
 ) {
-    // SAFETY: as in `send`; the name, the action and the body stay where they
-    // are for this call.
+    // SAFETY: as in `send`; the name, the action and the body stay valid for
+    // the duration of this call.
     let (hooks, name, action, said) = unsafe {
         (
             &mut *context.cast::<Hooks>(),
@@ -473,23 +533,26 @@ unsafe extern "C" fn told(
     });
 }
 
-/// **One portals core.** It exposes actions under names, and enters names
-/// that other cores expose, over links its caller numbers.
+/// One portals core.
+///
+/// It exposes actions under names, and enters names that other cores expose,
+/// over links that its caller numbers.
 pub struct Core {
     raw: NonNull<sys::Core>,
     hooks: NonNull<Hooks>,
 }
 
-// SAFETY: a core has no thread of its own and keeps nothing a thread owns:
-// whoever holds it may call it.
+// SAFETY: a core has no thread of its own and holds nothing that a thread
+// owns, so whoever holds it may call it.
 unsafe impl Send for Core {}
 
 impl Core {
-    /// A core with nothing exposed and nothing entered, or `None` where
-    /// there is no memory for one.
+    /// Creates a core with nothing exposed and nothing entered.
+    ///
+    /// Returns `None` if there is not enough memory for one.
     pub fn new() -> Option<Core> {
         let hooks = NonNull::from(Box::leak(Box::<Hooks>::default()));
-        // SAFETY: the hooks live until `drop` has freed the core.
+        // SAFETY: the hooks stay alive until `drop` has freed the core.
         let raw = unsafe { sys::portals_sys_new(hooks.as_ptr().cast(), send, allow, act, told) };
         match NonNull::new(raw) {
             Some(raw) => Some(Core { raw, hooks }),
@@ -502,17 +565,20 @@ impl Core {
     }
 
     fn hooks(&mut self) -> &mut Hooks {
-        // SAFETY: the core is not at work while its caller holds it here.
+        // SAFETY: the core is not busy while its caller holds it here.
         unsafe { self.hooks.as_mut() }
     }
 
-    /// **Exposes actions under a name**, for visitors to enter: what the
-    /// name exposes, and `act`, which answers each call to one of its
-    /// actions with the packed value, or with an [`Error`], whose message
-    /// reaches the caller (one whose code is ok answers failed). `act` runs
-    /// while the core is at work. The core answers `@describe` itself.
-    /// False: the name is not an id, it is exposed already, every place is
-    /// taken, or a text holds a NUL.
+    /// Exposes actions under a name, for visitors to enter.
+    ///
+    /// `exposed` describes what the name exposes. `act` handles each call to
+    /// one of its actions, and returns the packed value or an [`Error`], whose
+    /// message reaches the caller (an error whose code is ok becomes failed).
+    /// `act` runs while the core is busy. The core replies to `@describe`
+    /// itself.
+    ///
+    /// Returns false if the name is not an id, it is already exposed, no slot
+    /// is free, or a string contains a NUL.
     pub fn expose(
         &mut self,
         name: &str,
@@ -529,13 +595,13 @@ impl Core {
                 .map(|action| CString::new(*action))
                 .collect::<Result<Vec<_>, _>>(),
         );
-        // C reads a NUL as the end of a text, so a text that holds one is
-        // refused.
+        // C reads a NUL as the end of a string, so a string that contains one
+        // is rejected.
         let (Ok(id), Ok(description), Ok(kind), Ok(actions)) = texts else {
             return false;
         };
         let listed: Vec<*const c_char> = actions.iter().map(|action| action.as_ptr()).collect();
-        // SAFETY: the shim copies every text before it returns.
+        // SAFETY: the shim copies every string before it returns.
         let taken = unsafe {
             sys::portals_sys_expose(
                 self.raw.as_ptr(),
@@ -553,8 +619,10 @@ impl Core {
         taken
     }
 
-    /// Takes a name back. Its visitors get the ended frame, and no event
-    /// tells of them.
+    /// Removes an exposed name.
+    ///
+    /// Its visitors receive the ended frame, and no event is reported for
+    /// them.
     pub fn unexpose(&mut self, name: &str) {
         if let Ok(id) = CString::new(name) {
             // SAFETY: the name is read before the call returns.
@@ -563,12 +631,17 @@ impl Core {
         self.hooks().exposed.remove(name);
     }
 
-    /// **A whole frame arrived** on `link`, from `who` the medium vouches
-    /// for (0: nobody). Answers what it came to: every visitor that came in
-    /// or went, every visit of this side let in or ended, and every reply to
-    /// a call of this side.
+    /// Processes a whole frame that arrived on `link` from `who`, the sender's
+    /// identity as reported by the ether (0 if it identifies nobody).
+    ///
+    /// The frame is bytes, as [`Cbor`] packs it: [`unpack_frame`] unpacks
+    /// data that a link carries in another form.
+    ///
+    /// Returns the resulting events: every visitor whose connection opened or
+    /// ended, every visit of this side that was accepted or ended, and every
+    /// reply to a call made by this side.
     pub fn arrive(&mut self, link: u32, who: u32, frame: &[u8]) -> Vec<Event> {
-        // SAFETY: the frame stays where it is until the call returns.
+        // SAFETY: the frame stays valid until the call returns.
         unsafe {
             sys::portals_sys_arrive(self.raw.as_ptr(), link, who, frame.as_ptr(), frame.len())
         };
@@ -576,11 +649,13 @@ impl Core {
         std::mem::take(&mut self.hooks().events)
     }
 
-    /// A link is over: every connection on it ends with [`Code::Gone`] and
-    /// the message `why`, or no message when it is empty; each one this side
-    /// is to hear of is answered as an [`Event::Close`], and nothing is sent
-    /// for it. C reads a NUL as the end of a text, so a message that holds
-    /// one is left out.
+    /// Handles a link that has ended.
+    ///
+    /// Every connection on it ends with [`Code::Gone`] and the message `why`,
+    /// or with no message if `why` is empty. Each one that this side should
+    /// hear about is returned as an [`Event::Close`], and nothing is sent for
+    /// it. C reads a NUL as the end of a string, so a message that contains
+    /// one is omitted.
     pub fn link_ended(&mut self, link: u32, why: &str) -> Vec<Event> {
         let why = CString::new(why).unwrap_or_default();
         // SAFETY: the core reads the message before it returns.
@@ -588,44 +663,52 @@ impl Core {
         std::mem::take(&mut self.hooks().events)
     }
 
-    /// Makes one frame for each connection that has something to say, for
-    /// [`Core::sent`] to hand out.
+    /// Builds one frame for each connection that has something to send, for
+    /// [`Core::sent`] to return.
     pub fn flush(&mut self) {
         self.say_kept();
-        // SAFETY: the core is this one's own.
+        // SAFETY: this `Core` owns the core.
         unsafe { sys::portals_sys_flush(self.raw.as_ptr()) };
     }
 
-    /// **The core's only clock**: what the other side has not confirmed is
-    /// said again at the next flush, and a visitor not heard for eight of
-    /// these is quiet, and gives its place to a new visitor when every place
-    /// is taken. Call it about once a second.
+    /// Advances the core's only clock.
+    ///
+    /// Call it about once a second. Entries that the other side has not
+    /// acknowledged are resent at the next flush, and a visitor not heard from
+    /// for eight ticks is quiet: it gives up its slot to a new visitor when no
+    /// slot is free.
     pub fn tick(&mut self) {
-        // SAFETY: the core is this one's own.
+        // SAFETY: this `Core` owns the core.
         unsafe { sys::portals_sys_tick(self.raw.as_ptr()) };
         self.say_kept();
     }
 
-    /// **Enters** what another core exposes under `name`, over `link`, and
-    /// answers the connection: [`Event::Open`] or [`Event::Close`] follows.
-    /// Calls made before it opens wait behind the entering. A call of the
-    /// host into this visit is answered [`Code::Unknown`]. `None`: the name
-    /// is not an id, or no place is free.
+    /// Enters what another core exposes under `name`, over `link`, and
+    /// returns the connection.
+    ///
+    /// [`Event::Open`] or [`Event::Close`] follows. Calls made before the
+    /// connection opens wait behind the `@enter` call. A call from the host
+    /// into this visit gets the reply [`Code::Unknown`].
+    ///
+    /// Returns `None` if the name is not an id, or no slot is free.
     pub fn enter(&mut self, name: &str, link: u32) -> Option<u32> {
         self.enter_with(name, link, |_| Err(Code::Unknown.into()))
     }
 
-    /// **Enters as [`Core::enter`] does, and brings actions** for the host
-    /// to call back: `act` answers each call the host makes into this visit,
-    /// as the `act` of [`Core::expose`] does. It is handed the name entered,
-    /// the action, `who` 0, the connection and the payload, and runs while
-    /// the core is at work.
+    /// Enters like [`Core::enter`], and provides actions for the host to call
+    /// back.
     ///
-    /// The visitor takes a call of the host as it comes, also while calls of
-    /// its own wait to be confirmed, and then the answer may find no room. It
-    /// is kept, and said again after every frame that arrives and at every
-    /// flush and tick, until the core takes it or the connection is over: it
-    /// is never dropped, and never said twice.
+    /// `act` handles each call that the host makes into this visit, like the
+    /// `act` of [`Core::expose`]. It receives the name entered, the action,
+    /// `who` 0, the connection and the payload, and runs while the core is
+    /// busy.
+    ///
+    /// The visitor accepts a call from the host as soon as it arrives, even
+    /// while its own calls are waiting to be acknowledged, and then the reply
+    /// may not fit in the queue. The reply is kept, and offered to the core
+    /// again after every frame that arrives and at every flush and tick, until
+    /// the core accepts it or the connection ends: it is never dropped, and
+    /// never sent twice.
     pub fn enter_with(
         &mut self,
         name: &str,
@@ -642,13 +725,13 @@ impl Core {
         Some(connection)
     }
 
-    /// Says every kept answer the core takes now, and lets go of those whose
-    /// connection is over.
+    /// Sends every kept reply that the core accepts now, and drops those whose
+    /// connection has ended.
     fn say_kept(&mut self) {
         let raw = self.raw.as_ptr();
         let mut kept = std::mem::take(&mut self.hooks().kept);
         kept.retain(|(connection, index, code, answer)| {
-            // SAFETY: the answer stays where it is until the call returns.
+            // SAFETY: the reply stays valid until the call returns.
             !unsafe {
                 sys::portals_sys_reply(
                     raw,
@@ -660,13 +743,15 @@ impl Core {
                 )
             }
         });
-        // A reply tells nothing, so nothing was kept meanwhile.
+        // A reply reports no event, so nothing was kept in the meantime.
         self.hooks().kept = kept;
     }
 
-    /// **Calls `action`** on a connection, with a packed payload, and
-    /// answers the call's index, which its [`Event::Reply`] carries. `None`:
-    /// it could not be queued, or the connection is over.
+    /// Calls `action` on a connection, with a packed payload, and returns the
+    /// call's index, which its [`Event::Reply`] carries.
+    ///
+    /// Returns `None` if the call could not be queued, or the connection has
+    /// ended.
     pub fn call(&mut self, connection: u32, action: &str, payload: Option<&[u8]>) -> Option<u32> {
         let action = CString::new(action).ok()?;
         let (at, length) = payload.map_or((null(), 0), |packed| (packed.as_ptr(), packed.len()));
@@ -678,16 +763,21 @@ impl Core {
         (index != 0).then_some(index)
     }
 
-    /// Ends a connection from this side: the other side gets the ended
-    /// frame, and no event tells of it.
+    /// Ends a connection from this side.
+    ///
+    /// The other side receives the ended frame, and no event is reported for
+    /// it.
     pub fn leave(&mut self, connection: u32) {
-        // SAFETY: the core is this one's own.
+        // SAFETY: this `Core` owns the core.
         unsafe { sys::portals_sys_leave(self.raw.as_ptr(), connection) };
         self.hooks().visits.remove(&connection);
     }
 
-    /// Every frame the core sent since this was last asked, each with its
-    /// link, in the order it sent them.
+    /// Returns every frame the core sent since the last call, each with its
+    /// link, in the order they were sent.
+    ///
+    /// Each frame is bytes, as [`Cbor`] packs it: [`pack_frame`] packs it for
+    /// a link that carries another form.
     pub fn sent(&mut self) -> Vec<(u32, Vec<u8>)> {
         std::mem::take(&mut self.hooks().sent)
     }
@@ -695,7 +785,7 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
-        // SAFETY: both were made in `new` and are freed here alone, the core
+        // SAFETY: both were made in `new` and are freed only here, the core
         // first, since it holds the hooks' address.
         unsafe {
             sys::portals_sys_free(self.raw.as_ptr());
