@@ -1,12 +1,16 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! Compiles the portals core in C, which the crate includes as a git
-//! submodule, and the crate's shim over it, with the limits the crate sets.
+//! Compiles the portals core and the JSON packager in C, which the crate
+//! includes as a git submodule, and the crate's shim over them, with the limits
+//! the crate sets.
 
 /// The core's source files: the `portals-c` repository, a git submodule in
 /// this crate's folder.
 const CORE: &str = "portals-c/core/src";
+
+/// The JSON packager's source files, in the same repository.
+const JSON: &str = "portals-c/packager-json/src";
 
 /// The core's limits, the same for every program that uses the crate. A frame
 /// is prefixed with a 2-byte length, which holds at most 65,535, and the core
@@ -25,7 +29,7 @@ fn main() {
         "the portals core in C is not in portals-sys/{CORE}: it is a git submodule, so run `git submodule update --init` in the repository"
     );
     let mut c = cc::Build::new();
-    c.include(CORE).std("c99");
+    c.include(CORE).include(JSON).std("c99");
     for (limit, value) in LIMITS {
         c.define(limit, value);
     }
@@ -38,9 +42,13 @@ fn main() {
         .compile("portals_shim");
     c.file(format!("{CORE}/portals.c"))
         .file(format!("{CORE}/cbor.c"))
+        .file(format!("{JSON}/portals_json.c"))
         .compile("portals");
     for file in ["portals.c", "cbor.c", "portals.h"] {
         println!("cargo::rerun-if-changed={CORE}/{file}");
+    }
+    for file in ["portals_json.c", "portals_json.h"] {
+        println!("cargo::rerun-if-changed={JSON}/{file}");
     }
     println!("cargo::rerun-if-changed=src/shim.c");
     println!("cargo::rerun-if-changed=build.rs");

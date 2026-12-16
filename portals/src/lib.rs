@@ -18,6 +18,11 @@
 //! portal's loop ([`Portal::run`], [`Portal::step`]), and the actions run
 //! inside it.
 //!
+//! A packager packs each frame into the form that its link carries, and
+//! unpacks what arrives ([`Packager`]): [`Cbor`], the paradigm's bytes,
+//! which is a portal's default, and which [`Portal::packager`] replaces;
+//! [`Json`], the paradigm's text; or a custom one.
+//!
 //! No visitor is accepted unless the application allows it: see [`Allow`].
 //!
 //! [`Core`] is the portals core on its own, for an application that carries
@@ -26,10 +31,12 @@
 //! It does no input or output and has no thread: the application passes it
 //! every frame that arrived ([`Core::arrive`]), lets it send
 //! ([`Core::flush`]), collects the frames it built ([`Core::sent`]), and
-//! tells it that time has passed ([`Core::tick`]). Every method takes the
-//! core as `&mut`, so whoever holds it is its only caller, and no callback
-//! from the core calls into it again: an action is handled by a closure that
-//! does not receive the core.
+//! tells it that time has passed ([`Core::tick`]). Its frames are bytes, as
+//! [`Cbor`] packs them, and [`unpack_frame`] and [`pack_frame`] apply the
+//! packager of a link to each frame. Every method takes the core as `&mut`,
+//! so whoever holds it is its only caller, and no callback from the core
+//! calls into it again: an action is handled by a closure that does not
+//! receive the core.
 //!
 //! A payload is a CBOR value: [`pack`] and [`unpack`] convert a JSON value to
 //! its bytes and back. [`write_frame`] and [`read_frame`] carry frames over a
@@ -46,11 +53,13 @@ use serde_json::Value;
 
 mod ether;
 mod frame;
+mod packager;
 mod portal;
 mod value;
 
 pub use ether::{Arrived, Ether, LocalEther, ProgramEther, StreamEther};
 pub use frame::{read_frame, write_frame};
+pub use packager::{Cbor, Json, Packager, pack_frame, unpack_frame};
 pub use portal::{Entering, Exposing, Portal, Visitor};
 pub use value::{pack, unpack};
 
@@ -328,6 +337,32 @@ unsafe fn bytes<'a>(at: *const u8, length: usize) -> &'a [u8] {
     }
 }
 
+/// Converts a frame between JSON text and the bytes that the core reads.
+///
+/// `convert` is one of the shim's two conversion functions. The result is
+/// written into a buffer of `capacity` bytes, which holds any result. Returns
+/// `None` if the input cannot be converted to the other form.
+fn converted(
+    convert: unsafe extern "C" fn(*const u8, usize, *mut u8, usize, *mut usize) -> bool,
+    input: &[u8],
+    capacity: usize,
+) -> Option<Vec<u8>> {
+    let (mut output, mut length) = (vec![0; capacity], 0);
+    // SAFETY: the conversion reads `input` and writes at most `capacity`
+    // bytes into `output` before it returns, and it uses no core.
+    let ok = unsafe {
+        convert(
+            input.as_ptr(),
+            input.len(),
+            output.as_mut_ptr(),
+            capacity,
+            &mut length,
+        )
+    };
+    output.truncate(length);
+    (ok && length <= capacity).then_some(output)
+}
+
 /// Called when a frame leaves: copies it out of the core's own buffer and
 /// keeps it.
 ///
@@ -599,6 +634,9 @@ impl Core {
     /// Processes a whole frame that arrived on `link` from `who`, the sender's
     /// identity as reported by the ether (0 if it identifies nobody).
     ///
+    /// The frame is bytes, as [`Cbor`] packs it: [`unpack_frame`] unpacks
+    /// data that a link carries in another form.
+    ///
     /// Returns the resulting events: every visitor whose connection opened or
     /// ended, every visit of this side that was accepted or ended, and every
     /// reply to a call made by this side.
@@ -737,6 +775,9 @@ impl Core {
 
     /// Returns every frame the core sent since the last call, each with its
     /// link, in the order they were sent.
+    ///
+    /// Each frame is bytes, as [`Cbor`] packs it: [`pack_frame`] packs it for
+    /// a link that carries another form.
     pub fn sent(&mut self) -> Vec<(u32, Vec<u8>)> {
         std::mem::take(&mut self.hooks().sent)
     }

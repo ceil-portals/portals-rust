@@ -1,13 +1,13 @@
 [package]
 name = "portals-sys"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/ceil-portals/portals-rust"
 description = "The portals core in C, compiled into the crate with fixed limits, and raw FFI bindings to it, for the portals crate"
 links = "portals"
-# What the crate holds: of the C library's repository, only the core's files that the build compiles.
+# What the crate holds: of the C library's repository, only the files that the build compiles.
 include = [
   "/build.rs",
   "/src/**",
@@ -17,6 +17,8 @@ include = [
   "/portals-c/core/src/portals.c",
   "/portals-c/core/src/cbor.c",
   "/portals-c/core/src/portals.h",
+  "/portals-c/packager-json/src/portals_json.c",
+  "/portals-c/packager-json/src/portals_json.h",
 ]
 
 [build-dependencies]

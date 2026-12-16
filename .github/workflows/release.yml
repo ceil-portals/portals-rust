@@ -49,7 +49,12 @@ jobs:
               fi
             done
 
+      # The packagers are held to the paradigm's cases, which are in a repository of their own.
+      - name: Fetch the paradigm
+        run: git clone --depth 1 https://github.com/ceil-portals/portals-paradigm.git "$RUNNER_TEMP/portals-paradigm"
       - run: cargo test --workspace --locked
+        env:
+          PARADIGM: ${{ runner.temp }}/portals-paradigm
 
       # A token for this run alone, which the action takes back when the job ends.
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6

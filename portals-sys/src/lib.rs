@@ -3,10 +3,11 @@
 
 //! The portals core in C, compiled into the crate, and raw FFI bindings to it.
 //!
-//! The build compiles the core from `portals-c/core/src`, a git submodule in
-//! this crate's folder, with the limits that the crate sets: 32 names, 64
-//! connections, and frames and queues of 65,535 bytes. An application that
-//! uses the crate cannot change them.
+//! The build compiles the core from `portals-c/core/src` and the JSON packager
+//! from `portals-c/packager-json/src`, in a git submodule in this crate's
+//! folder, with the limits that the crate sets: 32 names, 64 connections, and
+//! frames and queues of 65,535 bytes. An application that uses the crate
+//! cannot change them.
 //! `src/shim.c` creates one core on the heap with its table of members,
 //! defines C functions that wrap it, and documents each one. This crate only
 //! declares them for Rust: the `portals` crate is the safe wrapper around
@@ -14,7 +15,8 @@
 //!
 //! The core has one caller at a time: nothing here may be called from two
 //! threads at the same time, and no callback from the core may call into it
-//! again.
+//! again. The two functions that convert a frame between JSON text and the
+//! bytes that the core reads use no core, and any thread may call them.
 
 use std::ffi::{c_char, c_void};
 
@@ -124,4 +126,18 @@ unsafe extern "C" {
         length: usize,
     ) -> bool;
     pub fn portals_sys_leave(core: *mut Core, connection: u32);
+    pub fn portals_sys_json_to_frame(
+        text: *const u8,
+        text_length: usize,
+        buffer: *mut u8,
+        capacity: usize,
+        length: *mut usize,
+    ) -> bool;
+    pub fn portals_sys_frame_to_json(
+        frame: *const u8,
+        frame_length: usize,
+        buffer: *mut u8,
+        capacity: usize,
+        length: *mut usize,
+    ) -> bool;
 }

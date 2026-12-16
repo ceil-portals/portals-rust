@@ -171,7 +171,7 @@ let sensor = Exposing::new("sensor")
 
 ## Calls, values and errors
 
-A payload and a call's result are each one value, a `serde_json::Value`: null, true, false, a number, a string, a list, or a map with string keys. `None` means no payload, or no value, and null is a separate value: an action that receives `None` was called with no payload, and an action that returns `Ok(None)` replies with no value. A value travels as CBOR. A number with no fractional part is sent as an integer, and any other number as a 64-bit float, and the members of a map are sent in the map's own order.
+A payload and a call's result are each one value, a `serde_json::Value`: null, true, false, a number, a string, a list, or a map with string keys. `None` means no payload, or no value, and null is a separate value: an action that receives `None` was called with no payload, and an action that returns `Ok(None)` replies with no value. A value travels as CBOR, or as JSON with the `Json` packager (see [Packagers](#packagers)). A number with no fractional part is sent as an integer, and any other number as a 64-bit float, and the members of a map are sent in the map's own order.
 
 `serde_json` keeps the members of a map sorted by key, whatever order they were written or received in. If you need the original order, enable its `preserve_order` feature:
 
@@ -396,6 +396,78 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Packagers
+
+A packager packs each frame into the form that its link carries, and unpacks what arrives on the link. Both ends of a link must use the same packager. Two packagers are built in, one for each form of a frame that the paradigm defines:
+
+| Packager | Description |
+| --- | --- |
+| `Cbor` | Packs a frame as CBOR bytes, the form that the core reads and writes. It is the default |
+| `Json` | Packs a frame as the UTF-8 bytes of its JSON text, such as `{"from":"sensor","to":"3a1aa6e23fe54021","sync":3,"queue":[{"index":40963,"reply":3,"payload":{"celsius":21}}]}` |
+
+Set the packager when you create the portal. Every frame of its ether goes through it:
+
+```rust,no_run
+use portals::{Json, Portal, StreamEther};
+
+let portal = Portal::new(StreamEther::stdio()).packager(Json);
+```
+
+Data that arrives and is not a frame is dropped. Payloads and results are the same whatever the packager: a `serde_json::Value` for your code, which travels inside the frame. A frame takes more bytes as text than as CBOR, and a stream carries at most 65,535 bytes in a frame: with `Json` on a stream, a frame whose text is longer than that cannot be sent, and the calls and replies in it never arrive.
+
+A custom packager is a type that implements the `Packager` trait, which has two methods:
+
+| Method | Description |
+| --- | --- |
+| `pack(frame)` | Packs an unpacked frame into the form that the link carries, or returns `None` if it cannot be packed |
+| `unpack(data)` | Unpacks data that arrived, or returns `None` if it is not a frame |
+
+The unpacked frame is a `serde_json::Value` in the shape that the paradigm defines: `{ from, to, sync, queue }` or `{ from, to, error }`, with the entries `{ index, call, payload }`, `{ index, reply, payload }` or `{ index, reply, error: { code, message } }`. A packager applies no rule of the paradigm and decides nothing about a frame: it only changes its form, and the core applies the rules. For a custom packager, the library converts each frame between that shape and the core's bytes, so the members of a map in a payload are in the order that a `serde_json::Value` keeps. This packager prefixes the JSON text of each frame:
+
+```rust,no_run
+use portals::{Json, Packager, Portal, StreamEther};
+use serde_json::Value;
+
+/// The JSON text of a frame, prefixed with `portals:`.
+struct Prefixed;
+
+impl Packager for Prefixed {
+    fn pack(&self, frame: &Value) -> Option<Vec<u8>> {
+        Some([b"portals:".as_slice(), &Json.pack(frame)?].concat())
+    }
+
+    fn unpack(&self, data: &[u8]) -> Option<Value> {
+        Json.unpack(data.strip_prefix(b"portals:")?)
+    }
+}
+
+let portal = Portal::new(StreamEther::stdio()).packager(Prefixed);
+```
+
+If you use `Core` directly, as in [Using the core directly](#using-the-core-directly), you apply the packager of each link yourself, with two functions: `unpack_frame(packager, data)` unpacks data that arrived into the frame that `arrive` takes, or returns `None` for data that is not a frame, and `pack_frame(packager, frame)` packs a frame that `sent` returned into the form that its link carries. So one core can serve links with different packagers. This loop carries the frames of a core over standard input and output as JSON text:
+
+```rust,no_run
+use std::io;
+
+use portals::{Core, Json, pack_frame, read_frame, unpack_frame, write_frame};
+
+fn carry(core: &mut Core) -> io::Result<()> {
+    let (mut input, mut output) = (io::stdin().lock(), io::stdout().lock());
+    while let Some(data) = read_frame(&mut input)? {
+        if let Some(frame) = unpack_frame(&Json, &data) {
+            core.arrive(1, 0, &frame);
+        }
+        core.flush();
+        for (_, frame) in core.sent() {
+            if let Some(text) = pack_frame(&Json, &frame) {
+                write_frame(&mut output, &text)?;
+            }
+        }
+    }
+    Ok(())
+}
+```
+
 ## Names and ids
 
 A name that something is exposed under, or that is entered, must be an id: 1 to 36 visible ASCII characters, each from `!` to `~`, so letters, digits and punctuation, with no spaces. `expose` and `enter` reject any other name with `failed`, and the message explains why. A human-readable name belongs in the description.
@@ -525,14 +597,15 @@ The library has no helper for an env, and does not check one: `.kind("env")` onl
 
 ## Building and testing
 
-In a clone with its submodule checked out:
+In a clone with its submodule checked out, and with the paradigm's repository beside it:
 
 ```sh
+git clone https://github.com/ceil-portals/portals-paradigm ../portals-paradigm
 cargo build
 cargo test
 ```
 
-`cargo test` builds both crates and the examples, runs the tests, which start the examples as separate processes, and compiles the Rust code in this README.
+`cargo test` builds both crates and the examples, runs the tests, which start the examples as separate processes, and compiles the Rust code in this README. The packagers are tested against the paradigm's test cases, which the tests read from `../portals-paradigm`, or from the folder set in the environment variable `PARADIGM`.
 
 ## Platforms
 
@@ -540,7 +613,7 @@ macOS and Linux. The core gets its random bits from the operating system, throug
 
 ## The frames
 
-The portals core in C, compiled into the crate, complies with CEIL Portals, version 1. Its packager writes frames as CBOR, so the other side of a connection must pack them the same way.
+The portals core in C, compiled into the crate, complies with CEIL Portals, version 1. It reads and writes frames as CBOR, and the packager of a portal packs them into the form that its link carries, as CBOR or as JSON text: the other end of the link must pack them the same way.
 
 ## Licence
 

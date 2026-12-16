@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::{
-    Allow, Arrived, Call, Code, Core, Error, Ether, Event, Exposed, Limits, limits, pack, unpack,
+    Allow, Arrived, Call, Cbor, Code, Core, Error, Ether, Event, Exposed, Limits, Packager, limits,
+    pack, pack_frame, unpack, unpack_frame,
 };
 
 /// How often the portal ticks its core.
@@ -256,6 +257,10 @@ fn id(name: &str) -> Result<(), Error> {
 /// keeps replying to calls to the names it exposes. It can be moved to
 /// another thread if its ether can.
 ///
+/// It packs every frame for its ether with its packager, and uses it to
+/// unpack every frame that arrives. The default packager is [`Cbor`], and
+/// [`Portal::packager`] sets another.
+///
 /// It has its own timer: it ticks the core once a second, so entries that the
 /// other side has not acknowledged are resent, and how long a visitor has
 /// been quiet is counted in seconds. When a link of the ether ends, every
@@ -269,6 +274,8 @@ fn id(name: &str) -> Result<(), Error> {
 pub struct Portal<E> {
     core: Core,
     ether: E,
+    /// Packs the frames for the ether, and unpacks the frames that arrive.
+    packager: Box<dyn Packager + Send>,
     /// The callbacks of each name exposed here, keyed by the name.
     names: HashMap<String, Hooks>,
     /// The visitors whose connections are open, keyed by their connection.
@@ -290,7 +297,8 @@ pub struct Portal<E> {
 }
 
 impl<E: Ether> Portal<E> {
-    /// Creates a portal on `ether`, with nothing exposed and nothing entered.
+    /// Creates a portal on `ether`, with nothing exposed, nothing entered,
+    /// and [`Cbor`] as its packager.
     ///
     /// # Panics
     ///
@@ -299,6 +307,7 @@ impl<E: Ether> Portal<E> {
         Portal {
             core: Core::new().expect("out of memory: could not allocate the portals core"),
             ether,
+            packager: Box::new(Cbor),
             names: HashMap::new(),
             visitors: HashMap::new(),
             visits: HashMap::new(),
@@ -308,6 +317,17 @@ impl<E: Ether> Portal<E> {
             tick: Instant::now() + SECOND,
             over: false,
         }
+    }
+
+    /// Sets the packager that the portal uses to pack every frame for its
+    /// ether and to unpack every frame that arrives, and returns the portal.
+    ///
+    /// The other end of each link must pack its frames the same way. Data
+    /// that arrives and is not a frame is dropped, and a frame that cannot be
+    /// packed is lost, like a frame that the ether cannot send.
+    pub fn packager(mut self, packager: impl Packager + Send) -> Portal<E> {
+        self.packager = Box::new(packager);
+        self
     }
 
     /// Exposes actions under a name, for visitors to enter.
@@ -553,8 +573,10 @@ impl<E: Ether> Portal<E> {
             Arrived::Nothing => {}
             Arrived::Frame { link, who, frame } => {
                 self.links.insert(link);
-                let events = self.core.arrive(link, who, &frame);
-                self.told(events);
+                if let Some(frame) = unpack_frame(self.packager.as_ref(), &frame) {
+                    let events = self.core.arrive(link, who, &frame);
+                    self.told(events);
+                }
             }
             Arrived::Ended { link, why } => {
                 self.links.remove(&link);
@@ -579,11 +601,13 @@ impl<E: Ether> Portal<E> {
     }
 
     /// Builds a frame for each connection that has something to send, and
-    /// passes every frame the core built to the ether.
+    /// packs every frame the core built and passes it to the ether.
     fn send(&mut self) {
         self.core.flush();
         for (link, frame) in self.core.sent() {
-            self.ether.send(link, &frame);
+            if let Some(packed) = pack_frame(self.packager.as_ref(), &frame) {
+                self.ether.send(link, &packed);
+            }
         }
     }
 

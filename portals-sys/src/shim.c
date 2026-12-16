@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 // The portals core in C (portals-c/core) as this crate builds it: one core created here, on the heap, with its table of
-// members, and C functions that wrap it for Rust. The limits are set where the C files are compiled (build.rs), so Rust
-// holds a pointer to the core and never looks inside. src/lib.rs declares these functions for Rust.
+// members, the C functions that wrap it for Rust, and the two functions that convert a frame between JSON text and the
+// bytes that the core reads. The limits are set where the C files are compiled (build.rs), so Rust holds a pointer to
+// the core and never looks inside. src/lib.rs declares these functions for Rust.
 //
 // The core calls back four functions that the caller provides once, along with its own context pointer: one sends a
 // frame, one decides who may call, one handles an action, and one reports an event. None of them calls into the core.
@@ -12,6 +13,7 @@
 // frame to a frame of a connection it does not know.
 #define _DEFAULT_SOURCE // glibc and musl declare getentropy only when a feature macro such as this one is defined
 #include "portals.h"
+#include "portals_json.h"
 #include <stdlib.h>
 #include <sys/random.h>
 #include <unistd.h>
@@ -20,6 +22,10 @@
 // header changes one of them.
 typedef char numbers[PORTAL_CALL == 1 && PORTAL_REPLY == 2 && PORTAL_OPEN == 3 && PORTAL_CLOSE == 4 && PORTAL_OK == 0 && PORTAL_DENIED == 1 &&
                      PORTAL_UNKNOWN == 2 && PORTAL_FAILED == 3 && PORTAL_GONE == 4 && PORTAL_TIMEOUT == 5 ? 1 : -1];
+// The bounds that Rust uses to size the buffer for a converted frame: the text converted from n bytes takes at most
+// 15 * n bytes, and the bytes converted from n bytes of text take at most 3 * n. This line fails to compile if the
+// header changes one of them.
+typedef char bounds[PORTAL_JSON_TEXT_SIZE(1) == 15 && PORTAL_JSON_FRAME_SIZE(1) == 3 ? 1 : -1];
 
 // Sends a frame on a link. The frame is the core's own buffer: the function must copy it before it returns.
 typedef void (*portals_sys_send)(void *context, uint32_t link, const uint8_t *frame, size_t length);
@@ -269,4 +275,27 @@ bool portals_sys_reply(portals_core *core, uint32_t connection, uint32_t index, 
 // Ends a connection from this side, with the ended frame and gone. No event is reported.
 void portals_sys_leave(portals_core *core, uint32_t connection) {
   portal_leave(core, connection);
+}
+
+// ── frames as JSON text ──────────────────────────────────────────────────────
+// Neither function uses a core: portals_json.h describes both conversions.
+
+// Converts a frame that arrived as JSON text into the bytes that the core reads, with portal_json_to_frame. The bytes
+// are written into `buffer`, up to `capacity`, and their full length is stored in `length`: the result is complete if
+// `*length <= capacity`. Returns false if the text is not a frame.
+bool portals_sys_json_to_frame(const uint8_t *text, size_t text_length, uint8_t *buffer, size_t capacity, size_t *length) {
+  portal_writer frame = { buffer, capacity, 0 };
+  bool ok = portal_json_to_frame((portal_bytes){ text, text_length }, &frame);
+  *length = frame.length;
+  return ok;
+}
+
+// Converts a frame that the core built into JSON text, with portal_frame_to_json. The text is written into `buffer`,
+// up to `capacity`, and its full length is stored in `length`: the result is complete if `*length <= capacity`. Returns
+// false if the frame has no JSON form.
+bool portals_sys_frame_to_json(const uint8_t *frame, size_t frame_length, uint8_t *buffer, size_t capacity, size_t *length) {
+  portal_writer text = { buffer, capacity, 0 };
+  bool ok = portal_frame_to_json((portal_bytes){ frame, frame_length }, &text);
+  *length = text.length;
+  return ok;
 }
