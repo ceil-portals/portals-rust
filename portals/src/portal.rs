@@ -16,8 +16,8 @@ use serde_json::Value;
 
 use crate::value::{DEPTH, nests_within};
 use crate::{
-    Allow, Arrived, Call, Cbor, Code, Core, Error, Ether, Event, Exposed, Limits, Packager,
-    described, forbidden, limits, pack, pack_frame, unpack, unpack_frame,
+    Allow, Arrived, Call, Cbor, Code, Core, Error, Ether, Event, Exposed, Limits, MAX_DEPTH,
+    Packager, described, forbidden, limits, pack, pack_frame, unpack_frame, unpack_within,
 };
 
 /// The default resend interval, and the longest wait of one iteration of
@@ -248,15 +248,29 @@ struct Visit {
 }
 
 /// Reads the value in the bytes of a payload or a reply: no value for no
-/// bytes, and failed for bytes that are not exactly one complete value.
-fn value(bytes: &[u8]) -> Result<Option<Value>, Error> {
+/// bytes, and failed for bytes that are not exactly one complete value, nested
+/// at most `levels` deep.
+fn value(bytes: &[u8], levels: usize) -> Result<Option<Value>, Error> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    unpack(bytes).map(Some).ok_or_else(|| Error {
+    unpack_within(bytes, levels).map(Some).ok_or_else(|| Error {
         code: Code::Failed,
         message: "the received bytes are not exactly one readable value".into(),
     })
+}
+
+/// Packs the result of an action: no bytes for no value, and failed for a value
+/// that is nested deeper than `levels`.
+fn packed(result: Option<Value>, levels: usize) -> Result<Vec<u8>, Error> {
+    match result {
+        None => Ok(Vec::new()),
+        Some(value) if nests_within(&value, levels) => Ok(pack(&value)),
+        Some(_) => Err(Error {
+            code: Code::Failed,
+            message: format!("the result is nested deeper than {levels} levels"),
+        }),
+    }
 }
 
 /// Checks that a name is an id, as the frames require: 1 to 36 bytes, each a
@@ -314,6 +328,8 @@ pub struct Portal<E> {
     awaited: Option<(u32, u32)>,
     /// The result of that wait, once there is one.
     outcome: Option<Result<Option<Value>, Error>>,
+    /// How deep lists and maps can be nested in a payload or a result.
+    max_depth: usize,
     /// How often the core ticks.
     interval: Duration,
     /// When the core last ticked, or when the portal was created.
@@ -339,6 +355,7 @@ impl<E: Ether> Portal<E> {
             visits: HashMap::new(),
             awaited: None,
             outcome: None,
+            max_depth: DEPTH,
             interval: SECOND,
             ticked: Instant::now(),
             over: false,
@@ -376,6 +393,32 @@ impl<E: Ether> Portal<E> {
         self
     }
 
+    /// Sets how deep lists and maps can be nested in a payload or a result, and
+    /// returns the portal. Default: 64 levels.
+    ///
+    /// The limit applies to every value that this side sends or receives. If a
+    /// value is nested deeper, only its call fails, with [`Code::Failed`], and
+    /// the connection stays open. The other side applies its own limit, so a
+    /// deeper value needs a higher limit on both sides.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `levels` is 0 or above [`MAX_DEPTH`], or if the portal exposes
+    /// a name or has an open visit.
+    pub fn max_depth(mut self, levels: usize) -> Portal<E> {
+        assert!(
+            (1..=MAX_DEPTH).contains(&levels),
+            "the maximum depth must be from 1 to {MAX_DEPTH} levels"
+        );
+        // Each closure that handles calls holds a copy of the limit.
+        assert!(
+            self.names.is_empty() && self.visits.is_empty(),
+            "the maximum depth must be set before a name is exposed or entered"
+        );
+        self.max_depth = levels;
+        self
+    }
+
     /// Exposes actions under a name, for visitors to enter.
     ///
     /// The core replies to `@describe` itself, and replies unknown to a call
@@ -410,6 +453,7 @@ impl<E: Ether> Portal<E> {
             actions: &listed,
             allow,
         };
+        let levels = self.max_depth;
         let act = move |call: Call<'_>| {
             let visitor = Visitor {
                 name: call.name.to_string(),
@@ -420,8 +464,7 @@ impl<E: Ether> Portal<E> {
                 .iter_mut()
                 .find(|(action, _)| action == call.action)
                 .ok_or_else(|| Error::from(Code::Unknown))?;
-            let given = action(value(call.payload)?, &visitor)?;
-            Ok(given.as_ref().map_or_else(Vec::new, pack))
+            packed(action(value(call.payload, levels)?, &visitor)?, levels)
         };
         let message = if self.names.contains_key(&name) {
             format!("{name:?} is already exposed")
@@ -495,6 +538,7 @@ impl<E: Ether> Portal<E> {
         }
         let listed = actions.keys().map(String::as_str);
         let provided = described(description.as_deref(), kind.as_deref(), listed);
+        let levels = self.max_depth;
         let act = move |call: Call<'_>| {
             if call.action == "@describe" {
                 return Ok(provided.clone());
@@ -502,8 +546,7 @@ impl<E: Ether> Portal<E> {
             let action = actions
                 .get_mut(call.action)
                 .ok_or_else(|| Error::from(Code::Unknown))?;
-            let given = action(value(call.payload)?)?;
-            Ok(given.as_ref().map_or_else(Vec::new, pack))
+            packed(action(value(call.payload, levels)?)?, levels)
         };
         let Some(connection) = self.core.open_with(&name, link, act) else {
             let limit = limits().connections;
@@ -550,8 +593,8 @@ impl<E: Ether> Portal<E> {
     ///   - this side is the host and the name starts with `@` and is not
     ///     `@describe`, the one reserved name that a host calls on its
     ///     visitor;
-    ///   - lists and maps nest deeper than 64 levels in the payload, which no
-    ///     side reads;
+    ///   - lists and maps are nested deeper in the payload than
+    ///     [`Portal::max_depth`] allows;
     ///   - the payload and the action's name do not fit in a frame together
     ///     with the rest of what it carries;
     ///   - there is no space for the call right now, as a connection holds
@@ -599,8 +642,9 @@ impl<E: Ether> Portal<E> {
             && action != "@describe"
         {
             "a host cannot call a name that starts with @ on a visitor, except @describe".into()
-        } else if payload.is_some_and(|payload| !nests_within(&payload, DEPTH)) {
-            format!("the payload is nested deeper than {DEPTH} levels")
+        } else if payload.is_some_and(|payload| !nests_within(&payload, self.max_depth)) {
+            let levels = self.max_depth;
+            format!("the payload is nested deeper than {levels} levels")
         } else if let Some(index) = self.core.call(connection, action, packed.as_deref()) {
             self.send();
             return self.wait(connection, index, Instant::now().checked_add(timeout));
@@ -785,7 +829,8 @@ impl<E: Ether> Portal<E> {
                 } => {
                     if self.awaited == Some((connection, index)) {
                         let packed = answer.map(|packed| packed.unwrap_or_default());
-                        self.outcome = Some(packed.and_then(|packed| value(&packed)));
+                        let read = packed.and_then(|packed| value(&packed, self.max_depth));
+                        self.outcome = Some(read);
                     }
                 }
             }

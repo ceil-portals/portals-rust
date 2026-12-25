@@ -6,7 +6,8 @@
 //! The build compiles the core from `portals-c/core/src` and the JSON packager
 //! from `portals-c/packager-json/src`, in a git submodule in this crate's
 //! folder, with the limits that the crate sets: 32 names, 64 connections,
-//! frames of 65,510 bytes and queues of 65,535 bytes. An application that uses
+//! frames of 65,510 bytes, queues of 65,535 bytes, and 256 levels of lists and
+//! maps in a value that the JSON packager converts. An application that uses
 //! the crate cannot change them.
 //! `src/shim.c` creates one core on the heap with its table of members,
 //! defines C functions that wrap it, and documents each one. This crate only

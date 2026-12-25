@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use portals::{
     Allow, Arrived, Cbor, Code, Core, Error, Ether, Event, Exposed, Exposing, Json, LocalEther,
-    Opening, Packager, Portal, StreamEther, pack, pack_frame, unpack_frame,
+    MAX_DEPTH, Opening, Packager, Portal, StreamEther, pack, pack_frame, unpack_frame,
 };
 use serde_json::{Value, json};
 
@@ -377,8 +377,10 @@ fn assert_only_this_call_fails(payload: &str) {
 }
 
 #[test]
-fn as_text_a_call_whose_payload_is_nested_65_levels_fails_and_the_next_one_runs() {
-    assert_only_this_call_fails(&lists(65));
+fn as_text_a_call_whose_payload_is_nested_65_levels_or_deeper_fails_and_the_next_one_runs() {
+    for levels in [65, MAX_DEPTH + 1, 300, 1_000] {
+        assert_only_this_call_fails(&lists(levels));
+    }
 }
 
 #[test]
@@ -434,8 +436,9 @@ fn visitor_of(payloads: &[&str]) -> Portal<TextHost> {
 }
 
 #[test]
-fn as_text_a_reply_whose_payload_cannot_be_converted_fails_its_call_and_the_visit_stays_open() {
-    for payload in [lists(65).as_str(), "1e999"] {
+fn as_text_a_reply_whose_payload_cannot_be_read_fails_its_call_and_the_visit_stays_open() {
+    let nested = [65, MAX_DEPTH + 1, 300, 1_000].map(lists);
+    for payload in nested.iter().map(String::as_str).chain(["1e999"]) {
         let mut alice = visitor_of(&["null", payload, "21"]);
         let (closed, ends) = mpsc::channel();
         let entering = Opening::new("sensor").on_close(move |error| {
@@ -455,7 +458,7 @@ fn as_text_a_reply_whose_payload_cannot_be_converted_fails_its_call_and_the_visi
 
 #[test]
 fn as_text_open_succeeds_even_if_the_reply_to_enter_carries_a_payload_that_cannot_be_converted() {
-    for payload in [lists(65).as_str(), "1e999"] {
+    for payload in [lists(MAX_DEPTH + 1).as_str(), "1e999"] {
         let mut alice = visitor_of(&[payload, "21"]);
         let sensor = alice.open("sensor").unwrap();
         let read = alice.call_within(sensor, "read", None, TIMEOUT);

@@ -16,12 +16,24 @@
 //! Reading also accepts a 32-bit float, and a byte string as a list of its
 //! bytes as numbers. A float that is NaN or infinite reads as null. Anything
 //! else, bytes left over after the value, and lists and maps nested deeper
-//! than [`DEPTH`] are not read. The other libraries have the same limit.
+//! than the limit are not read. The limit is [`DEPTH`] unless the application
+//! sets another one. The other libraries have the same default.
 
 use serde_json::{Map, Number, Value};
 
-/// How deep lists and maps may nest in a payload or a result.
+/// How deep lists and maps can be nested in a payload or a result, unless the
+/// application sets another limit.
 pub(crate) const DEPTH: usize = 64;
+
+/// The highest limit that [`Portal::max_depth`](crate::Portal::max_depth) and
+/// [`unpack_within`] accept for how deep lists and maps are nested, and the
+/// limit of the packagers.
+///
+/// `serde_json` calls itself for each level when it parses, copies, compares or
+/// drops a value. In a build without optimisation, each level uses up to about
+/// 3 KB of the stack, and a thread has 2 MB by default.
+// `PORTAL_JSON_DEPTH` in `portals-sys/build.rs` must be the same number.
+pub const MAX_DEPTH: usize = 256;
 
 /// Two to the power of 64: the smallest integer that a `u64` cannot hold.
 const PAST_U64: f64 = 18_446_744_073_709_551_616.0;
@@ -123,9 +135,23 @@ pub(crate) fn nests_within(value: &Value, levels: usize) -> bool {
 
 /// Returns the value in `bytes`, or `None` if they are not exactly one value
 /// that this side can read, with nothing after it.
+///
+/// Lists and maps can be nested 64 levels deep in it: [`unpack_within`] accepts
+/// another limit.
 pub fn unpack(bytes: &[u8]) -> Option<Value> {
+    unpack_within(bytes, DEPTH)
+}
+
+/// Returns the value in `bytes`, as [`unpack`] does, if lists and maps are
+/// nested at most `levels` deep in it.
+///
+/// Returns `None` for every value if `levels` is 0 or above [`MAX_DEPTH`].
+pub fn unpack_within(bytes: &[u8], levels: usize) -> Option<Value> {
+    if !(1..=MAX_DEPTH).contains(&levels) {
+        return None;
+    }
     let mut rest = bytes;
-    let value = read(&mut rest, DEPTH)?;
+    let value = read(&mut rest, levels)?;
     rest.is_empty().then_some(value)
 }
 
@@ -173,7 +199,15 @@ fn read(rest: &mut &[u8], depth: usize) -> Option<Value> {
                 .collect(),
         ),
         3 => Some(String::from_utf8_lossy(take(rest, count?)?).into()),
-        4 if depth > 0 => (0..count?).map(|_| read(rest, depth - 1)).collect(),
+        // A loop, because in a build without optimisation, `collect` uses
+        // about twice as much of the stack for each level.
+        4 if depth > 0 => {
+            let mut items = Vec::new();
+            for _ in 0..count? {
+                items.push(read(rest, depth - 1)?);
+            }
+            Some(Value::Array(items))
+        }
         5 if depth > 0 => {
             let mut members = Map::new();
             for _ in 0..count? {

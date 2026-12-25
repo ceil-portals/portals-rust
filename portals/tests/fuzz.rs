@@ -357,6 +357,10 @@ fn mutated_text_unpacks_only_if_it_is_a_frame_and_begins_a_connection_only_if_it
     fuzz(10_000, || {
         let mut text = cases[random(cases.len())].clone();
         mutate(&mut text, &cases);
+        let shown = String::from_utf8_lossy(&text);
+        // `Json` unpacks what serde_json reads as one value.
+        let value = serde_json::from_slice(&text).ok();
+        assert_eq!(Json.unpack(&text), value, "{shown}");
         let (frame, expected) = (unpack_frame(&Json, &text), read_text(&text));
         // serde_json rejects text with a number that a 64-bit float cannot
         // hold. The library reads that text: a payload with such a number is
@@ -367,7 +371,6 @@ fn mutated_text_unpacks_only_if_it_is_a_frame_and_begins_a_connection_only_if_it
         {
             return false;
         }
-        let shown = String::from_utf8_lossy(&text);
         assert_eq!(frame.is_some(), expected.is_some(), "{shown}");
         if let Some(frame) = &frame {
             assert_eq!(read_bytes(frame), expected, "{shown}");

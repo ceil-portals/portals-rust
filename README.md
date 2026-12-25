@@ -502,7 +502,7 @@ If you read this reply as a `serde_json::Value`, the actions are sorted by name 
 
 ## The limits
 
-They are fixed at build time, and are the same for every program that uses the crate. `limits()` returns the first four:
+All but the last one are fixed at build time, and are the same for every program that uses the crate. `limits()` returns the first four:
 
 | Limit | Value |
 | --- | --- |
@@ -512,17 +512,32 @@ They are fixed at build time, and are the same for every program that uses the c
 | Unacknowledged calls and replies, per connection | 65,535 bytes |
 | Replies that a visit keeps until there is space to send them | 256 |
 | Frames that have arrived on a stream and wait for the loop | 256 |
-| Lists and maps inside each other, in a payload or a result | 64 levels |
+| Lists and maps inside each other, in a payload or a result | 64 levels by default, 256 at most |
 
 A value must fit in one frame: a result that does not fit is `failed`, and a call that does not fit cannot be made. One core uses about 4.3 MB of memory, nearly all of it the space its 64 connections reserve for unacknowledged calls and replies. A visitor not heard from for eight resend intervals, eight seconds by default, is quiet, and gives up its slot to a new visitor when no slot is free.
 
 A visit accepts every call from its host, so its replies accumulate while the host acknowledges nothing. When a visit would have to keep a 257th reply, it ends with `gone` on both sides, and the message states the reason.
 
-Lists and maps can be nested 64 levels deep in a payload and in a result. For a deeper value:
+Lists and maps can be nested 64 levels deep in a payload and in a result. To set another limit, create the portal with `max_depth`:
+
+```rust,no_run
+use portals::{Portal, StreamEther};
+
+let portal = Portal::new(StreamEther::stdio()).max_depth(128);
+```
+
+It accepts 1 to `MAX_DEPTH`, which is 256, and panics for any other number. It also panics if the portal exposes a name or has an open visit. The maximum is 256 because `serde_json` calls itself for each level when it parses, copies, compares or drops a value, and in a build without optimisation, each level uses up to about 3 KB of the 2 MB of stack that a thread has by default.
+
+Each side applies its own limit, so for deeper values, set a higher one on both sides. For a value that is nested deeper than the limit of your portal:
 
 - If you send it, `call` returns `failed` and sends nothing. If it is the result of your action, the caller gets `failed`.
 - If it arrives, your action does not run and the reply is `failed`, or, for a result, `call` returns `failed`. The connection stays open. With the `Json` packager, the same applies to a number that is too large for a 64-bit float, such as `1e999`.
-- `unpack` returns `None`, and so does `pack` of the packagers `Json` and `Cbor`.
+
+The functions and the packagers do not use the limit of a portal:
+
+- `unpack(bytes)` returns `None` for a value that is nested deeper than 64 levels. `unpack_within(bytes, levels)` accepts another limit, from 1 to `MAX_DEPTH`, and returns `None` for any other number. `pack` has no limit.
+- The packagers `Json` and `Cbor`, and the functions `pack_frame` and `unpack_frame`, convert frames with payloads that are nested up to `MAX_DEPTH` levels deep. `pack` of both packagers returns `None` for a frame with a deeper payload.
+- With `Json`, a frame that arrives is dropped if its text is nested deeper than 1,024 levels. With a custom packager, it is dropped if the frame that `unpack` returns is nested deeper than 320 levels.
 
 ## Using the core directly
 
@@ -587,7 +602,7 @@ The events that `arrive` and `link_ended` return:
 
 `who` in `Event::Open` and `Event::Close` is the identity of the other side, as reported by the ether: the visitor's, or, for a visit of this side, its host's. It is 0 if the ether identifies nobody, and in the `Event::Close` of a visit that ended before its host replied to `@enter`.
 
-This side gets no event for an end that it caused itself with `close` or `unexpose`. Payloads and results are passed packed: `pack` turns a `serde_json::Value` into its CBOR bytes, and `unpack` reads them back, or returns `None` for bytes that are not exactly one complete value. A visitor accepts a call from the host as soon as it arrives, even while its own calls are waiting to be acknowledged, and then its reply may not fit in the queue: the core keeps the reply, and sends it as soon as the host's acknowledgements have freed enough space in the queue. [The limits](#the-limits) state how many replies it keeps.
+This side gets no event for an end that it caused itself with `close` or `unexpose`. Payloads and results are passed packed: `pack` turns a `serde_json::Value` into its CBOR bytes, and `unpack` reads them back, or returns `None` for bytes that are not exactly one complete value. A core does not read them, so it has no limit for how deep lists and maps are nested: `unpack` and `unpack_within` apply one (see [The limits](#the-limits)). A visitor accepts a call from the host as soon as it arrives, even while its own calls are waiting to be acknowledged, and then its reply may not fit in the queue: the core keeps the reply, and sends it as soon as the host's acknowledgements have freed enough space in the queue. [The limits](#the-limits) state how many replies it keeps.
 
 With `open_with`, `act` receives the host's identity as the `who` of each call. It receives `@describe` like any other call into the visit, and must reply with the description of what this side provides, in the form that [The two sides](#the-two-sides) shows. The core replies to every other name that starts with `@` itself. This visit provides `toggle`:
 

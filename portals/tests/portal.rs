@@ -18,8 +18,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use portals::{
-    Allow, Arrived, Cbor, Code, Core, Error, Ether, Event, Exposing, LocalEther, Opening, Packager,
-    Portal, ProgramEther, StreamEther, Visitor, limits, pack, unpack, write_frame,
+    Allow, Arrived, Cbor, Code, Core, Error, Ether, Event, Exposing, LocalEther, MAX_DEPTH,
+    Opening, Packager, Portal, ProgramEther, StreamEther, Visitor, limits, pack, unpack,
+    write_frame,
 };
 use serde_json::{Value, json};
 
@@ -1022,6 +1023,34 @@ fn a_portal_resends_immediately_when_its_ether_requests_it_and_only_on_that_link
 #[should_panic(expected = "the resend interval must be above zero")]
 fn a_resend_interval_of_zero_panics() {
     let _ = Portal::new(LocalEther::new()).resend_interval(Duration::ZERO);
+}
+
+#[test]
+#[should_panic(expected = "the maximum depth must be from 1 to")]
+fn a_maximum_depth_of_0_panics() {
+    let _ = Portal::new(LocalEther::new()).max_depth(0);
+}
+
+#[test]
+#[should_panic(expected = "the maximum depth must be from 1 to")]
+fn a_maximum_depth_above_the_highest_one_panics() {
+    let _ = Portal::new(LocalEther::new()).max_depth(MAX_DEPTH + 1);
+}
+
+#[test]
+#[should_panic(expected = "the maximum depth must be set before a name is exposed or entered")]
+fn a_maximum_depth_that_is_set_after_expose_panics() {
+    let mut host = Portal::new(LocalEther::new());
+    host.expose(greeter()).unwrap();
+    let _ = host.max_depth(MAX_DEPTH);
+}
+
+#[test]
+#[should_panic(expected = "the maximum depth must be set before a name is exposed or entered")]
+fn a_maximum_depth_that_is_set_after_open_panics() {
+    let (_host, [mut alice]) = hosted(greeter(), [ALICE]);
+    alice.open("greeter").unwrap();
+    let _ = alice.max_depth(MAX_DEPTH);
 }
 
 #[test]

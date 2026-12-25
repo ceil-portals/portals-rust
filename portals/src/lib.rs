@@ -39,8 +39,10 @@
 //! receive the core.
 //!
 //! A payload is a CBOR value: [`pack`] and [`unpack`] convert a JSON value to
-//! its bytes and back. [`write_frame`] and [`read_frame`] carry frames over a
-//! pipe.
+//! its bytes and back. Lists and maps can be nested 64 levels deep in it.
+//! [`Portal::max_depth`] sets another limit for a portal, and [`unpack_within`]
+//! accepts one, both up to [`MAX_DEPTH`]. [`write_frame`] and [`read_frame`]
+//! carry frames over a pipe.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -61,7 +63,7 @@ pub use ether::{Arrived, Ether, LocalEther, ProgramEther, StreamEther};
 pub use frame::{read_frame, write_frame};
 pub use packager::{Cbor, Json, Packager, pack_frame, unpack_frame};
 pub use portal::{Exposing, Opening, Portal, Visitor};
-pub use value::{pack, unpack};
+pub use value::{MAX_DEPTH, pack, unpack, unpack_within};
 
 /// The outcome of a call, or the reason a connection ended.
 ///

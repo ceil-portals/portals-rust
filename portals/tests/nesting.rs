@@ -1,30 +1,41 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-//! Lists and maps nested as deep as the largest frame allows, in the readers
-//! and in an action that returns its payload. A function that calls itself for
-//! each level overflows the stack of a test's thread with them, and a stack
-//! overflow ends the whole test program.
+//! Lists and maps inside each other, in the readers, in the packagers, and in
+//! the calls between two portals: at each limit, one level above it, and as
+//! deep as the largest frame allows. A function that calls itself for each
+//! level overflows the stack of a test's thread with the deepest ones, and a
+//! stack overflow ends the whole test program.
 
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
 use portals::{
-    Allow, Arrived, Cbor, Core, Error, Ether, Event, Exposed, Exposing, Json, LocalEther, Packager,
-    Portal, limits, pack, unpack, unpack_frame,
+    Allow, Arrived, Call, Cbor, Core, Error, Ether, Event, Exposed, Exposing, Json, LocalEther,
+    MAX_DEPTH, Opening, Packager, Portal, limits, pack, unpack, unpack_frame, unpack_within,
 };
 use serde_json::{Value, json};
 
-/// How many levels of lists and maps the library reads in a value.
-const READ: usize = 64;
+/// How many levels of lists and maps `unpack` reads in a value, and a portal by
+/// default.
+const DEFAULT: usize = 64;
+/// How many levels the text that `Json` unpacks can have, and a frame that a
+/// custom packager unpacked. A frame has 3 of them around a payload.
+const UNPACKED: usize = MAX_DEPTH + 64;
 /// More levels than the stack of a test's thread has space for, if a function
 /// calls itself for each one.
 const DEEP: usize = 100_000;
 /// How a frame ends whose last payload could not be converted from text: a byte
 /// string with the byte FF.
 const NOT_A_VALUE: &[u8] = b"\x41\xff";
+/// The error of a call whose payload or result arrived and cannot be read.
+const UNREADABLE: &str = "failed: the received bytes are not exactly one readable value";
 /// The timeout of every call through a portal.
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest that one iteration of a loop waits.
+const TURN: Duration = Duration::from_millis(5);
 
 /// Lists inside each other, or maps inside each other, each under an empty key.
 #[derive(Clone, Copy, Debug)]
@@ -178,44 +189,137 @@ fn a_portal_replies_failed_to_the_deepest_payload_that_fits_and_keeps_running() 
             arrived.collect()
         });
         // The call that fits is the one that is queued.
-        deepest(limits().frame / size, |levels| {
+        let levels = deepest(limits().frame / size, |levels| {
             visitor.call(&nested.bytes(*levels))
         });
-        assert_eq!(
-            visitor.result().unwrap_err().to_string(),
-            "failed: the received bytes are not exactly one readable value"
-        );
-        assert!(visitor.call(&nested.bytes(READ)));
-        assert_eq!(visitor.result(), Ok(Some(nested.bytes(READ))));
+        assert_eq!(visitor.result().unwrap_err().to_string(), UNREADABLE);
+        for levels in [DEFAULT + 1, 300, 1_000, levels] {
+            assert!(visitor.call(&nested.bytes(levels)));
+            assert_eq!(visitor.result().unwrap_err().to_string(), UNREADABLE);
+            assert!(visitor.call(&nested.bytes(DEFAULT)));
+            assert_eq!(visitor.result(), Ok(Some(nested.bytes(DEFAULT))));
+        }
+    }
+}
+
+/// An ether whose other side is a core. The frames that the core sends in
+/// return for a frame arrive one after another.
+struct CoreEther {
+    core: Core,
+    returned: VecDeque<Vec<u8>>,
+}
+
+impl Ether for CoreEther {
+    fn send(&mut self, _link: u32, frame: &[u8]) {
+        self.core.arrive(1, 501, frame, false);
+        self.core.flush();
+        let sent = self.core.sent().into_iter();
+        self.returned.extend(sent.map(|(_, frame)| frame));
+    }
+
+    fn poll(&mut self, wait: Duration) -> Arrived {
+        let Some(frame) = self.returned.pop_front() else {
+            thread::sleep(wait);
+            return Arrived::Nothing;
+        };
+        Arrived::Frame {
+            link: 1,
+            who: 0,
+            frame,
+        }
     }
 }
 
 #[test]
-fn a_value_is_read_up_to_64_levels_as_bytes_and_as_text_and_the_deepest_that_fits_is_not() {
-    let frame = |payload: &str| {
+fn a_result_nested_too_deep_that_arrives_as_bytes_fails_its_call_and_the_next_call_succeeds() {
+    for nested in [Nested::Lists, Nested::Maps] {
+        let mut core = Core::new().unwrap();
+        let sensor = Exposed {
+            actions: &["levels"],
+            allow: Allow::Everyone,
+            ..Exposed::default()
+        };
+        // It returns as many levels as the number in its payload.
+        let act = move |call: Call| {
+            let levels = unpack(call.payload).unwrap().as_u64().unwrap();
+            Ok(nested.bytes(levels as usize))
+        };
+        assert!(core.expose("sensor", sensor, act));
+        let returned = VecDeque::new();
+        let mut alice = Portal::new(CoreEther { core, returned });
+        let sensor = alice.open("sensor").unwrap();
+        let mut read = |levels: usize| {
+            let result = alice.call_within(sensor, "levels", Some(json!(levels)), TIMEOUT);
+            result.map_err(|error| error.to_string())
+        };
+        for levels in [DEFAULT + 1, 300, 1_000, 30_000] {
+            assert_eq!(read(levels), Err(UNREADABLE.to_string()), "{levels}");
+            assert_eq!(read(DEFAULT), Ok(Some(nested.value(DEFAULT))));
+        }
+    }
+}
+
+#[test]
+fn unpack_reads_64_levels_and_unpack_within_up_to_its_limit_from_1_to_the_maximum() {
+    for nested in [Nested::Lists, Nested::Maps] {
+        assert!(unpack(&nested.bytes(DEFAULT)).is_some());
+        assert_eq!(unpack(&nested.bytes(DEFAULT + 1)), None);
+        assert_eq!(unpack(&nested.bytes(limits().frame)), None);
+        for levels in [1, 4, MAX_DEPTH] {
+            let value = unpack_within(&nested.bytes(levels), levels).unwrap();
+            assert_eq!(value, nested.value(levels));
+            assert_eq!(pack(&value), nested.bytes(levels));
+            assert_eq!(unpack_within(&nested.bytes(levels + 1), levels), None);
+        }
+    }
+    for levels in [0, MAX_DEPTH + 1] {
+        assert_eq!(unpack_within(&pack(&json!(21)), levels), None);
+    }
+}
+
+#[test]
+fn as_text_a_payload_is_converted_up_to_the_maximum_depth_and_the_deepest_that_fits_is_no_frame() {
+    let frame = |payload: String| {
         format!(
             r#"{{"from":"a1","to":"sensor","sync":1,"queue":[{{"index":2,"call":"read","payload":{payload}}}]}}"#
         )
     };
     for (nested, size) in [(Nested::Lists, 2), (Nested::Maps, 5)] {
-        let value = unpack(&nested.bytes(READ)).unwrap();
-        assert_eq!(pack(&value), nested.bytes(READ));
-        assert_eq!(unpack(&nested.bytes(READ + 1)), None);
-        assert_eq!(unpack(&nested.bytes(limits().frame)), None);
-
-        // As text, a payload one level too deep becomes the byte FF, which is
-        // not a value, and text nested deeper than 128 levels is not a frame.
-        let as_bytes = |levels| unpack_frame(&Json, frame(&nested.text(levels)).as_bytes());
-        let whole = Cbor.unpack(&as_bytes(READ).unwrap()).unwrap();
-        assert_eq!(whole["queue"][0]["payload"], value);
-        assert!(as_bytes(READ + 1).unwrap().ends_with(NOT_A_VALUE));
+        let as_bytes = |levels| unpack_frame(&Json, frame(nested.text(levels)).as_bytes());
+        let whole = Cbor.unpack(&as_bytes(MAX_DEPTH).unwrap()).unwrap();
+        assert_eq!(whole["queue"][0]["payload"], nested.value(MAX_DEPTH));
+        // A payload that is nested deeper becomes the byte FF, which is not a
+        // value. A frame has 3 levels around it, and text nested deeper than
+        // 1,024 levels is not a frame.
+        for levels in [MAX_DEPTH + 1, 1_021] {
+            assert!(as_bytes(levels).unwrap().ends_with(NOT_A_VALUE));
+        }
         assert_eq!(unpack(b"\xff"), None);
-        let fits = |levels: &usize| frame(&nested.text(*levels)).len() <= limits().frame;
+        assert_eq!(as_bytes(1_022), None);
+        let unpacked = |levels| Json.unpack(frame(nested.text(levels)).as_bytes());
+        assert!(unpacked(UNPACKED - 3).is_some());
+        assert_eq!(unpacked(UNPACKED - 2), None);
+        let fits = |levels: &usize| frame(nested.text(*levels)).len() <= limits().frame;
         let levels = deepest(limits().frame / size, fits);
         println!("{nested:?}: {levels} levels fit in a frame of text");
         assert_eq!(as_bytes(levels), None);
-        assert_eq!(Json.unpack(frame(&nested.text(levels)).as_bytes()), None);
+        assert_eq!(unpacked(levels), None);
     }
+}
+
+#[test]
+fn only_an_open_bracket_outside_a_string_is_a_level_of_text() {
+    // An escaped quote does not end the string.
+    let in_a_string = json!(r#""[{"#.repeat(4 * UNPACKED));
+    let next_to_each_other = Value::Array(vec![json!([{}]); UNPACKED]);
+    for value in [in_a_string, next_to_each_other] {
+        let text = Json.pack(&value).unwrap();
+        assert_eq!(Json.unpack(&text), Some(value));
+    }
+    // After an escaped backslash, the quote ends the string.
+    let text = |levels| format!(r#"["]\\",{}]"#, Nested::Lists.text(levels));
+    assert!(Json.unpack(text(UNPACKED - 1).as_bytes()).is_some());
+    assert_eq!(Json.unpack(text(UNPACKED).as_bytes()), None);
 }
 
 #[test]
@@ -236,17 +340,17 @@ fn frame_with(payload: Value) -> Value {
 }
 
 #[test]
-fn json_and_cbor_pack_a_payload_of_64_levels_and_none_that_is_deeper() {
+fn json_and_cbor_pack_a_payload_of_the_maximum_depth_and_none_that_is_deeper() {
     for nested in [Nested::Lists, Nested::Maps] {
-        let whole = frame_with(nested.value(READ));
+        let whole = frame_with(nested.value(MAX_DEPTH));
         for packed in [
             Json.pack(&whole).map(|text| Json.unpack(&text)),
             Cbor.pack(&whole).map(|bytes| Cbor.unpack(&bytes)),
         ] {
             assert_eq!(packed, Some(Some(whole.clone())), "{nested:?}");
         }
-        assert!(Json.pack(&nested.value(READ)).is_some());
-        for levels in [READ + 1, DEEP] {
+        assert!(Json.pack(&nested.value(MAX_DEPTH)).is_some());
+        for levels in [MAX_DEPTH + 1, DEEP] {
             let mut frame = frame_with(nested.value(levels));
             assert_eq!(Json.pack(&frame), None);
             assert_eq!(Cbor.pack(&frame), None);
@@ -255,6 +359,24 @@ fn json_and_cbor_pack_a_payload_of_64_levels_and_none_that_is_deeper() {
             take_apart(value);
         }
     }
+}
+
+#[test]
+fn half_of_the_default_stack_of_a_thread_is_enough_to_read_and_pack_the_maximum_depth() {
+    let work = || {
+        for nested in [Nested::Lists, Nested::Maps] {
+            let value = unpack_within(&nested.bytes(MAX_DEPTH), MAX_DEPTH).unwrap();
+            assert_eq!(pack(&value), nested.bytes(MAX_DEPTH));
+            let frame = frame_with(value);
+            for packager in [&Json as &dyn Packager, &Cbor] {
+                let packed = packager.pack(&frame).unwrap();
+                assert!(packager.unpack(&packed).unwrap() == frame);
+            }
+        }
+    };
+    // The default is 2 MB.
+    let thread = thread::Builder::new().stack_size(1 << 20).spawn(work);
+    thread.unwrap().join().unwrap();
 }
 
 /// A packager outside the crate. Its data is one byte for each level of the
@@ -272,14 +394,15 @@ impl Packager for Levels {
 }
 
 #[test]
-fn a_payload_of_65_levels_from_a_custom_packager_is_converted_like_one_from_text() {
+fn a_payload_above_the_maximum_depth_from_a_custom_packager_is_converted_like_one_from_text() {
     for nested in [Nested::Lists, Nested::Maps] {
         let bytes = |levels| unpack_frame(&Levels(nested), &vec![0; levels]);
-        assert!(Cbor.unpack(&bytes(READ).unwrap()).is_some());
+        assert!(Cbor.unpack(&bytes(MAX_DEPTH).unwrap()).is_some());
         // The core accepts the entry, and only its call fails.
-        assert!(bytes(READ + 1).unwrap().ends_with(NOT_A_VALUE));
-        // Its text would be deeper than 128 levels, so it is not a frame.
-        assert_eq!(bytes(126), None);
+        for levels in [MAX_DEPTH + 1, 300, UNPACKED - 3] {
+            assert!(bytes(levels).unwrap().ends_with(NOT_A_VALUE));
+        }
+        assert_eq!(bytes(UNPACKED - 2), None);
     }
     // Writing this one as text level by level would overflow the stack in a
     // build without optimisation. Dropping it does not.
@@ -289,48 +412,115 @@ fn a_payload_of_65_levels_from_a_custom_packager_is_converted_like_one_from_text
 #[test]
 fn a_byte_string_is_read_as_a_list_so_it_is_one_more_level() {
     let inside = |levels: usize| [vec![0x81; levels], vec![0x42, 1, 2]].concat();
-    assert!(unpack(&inside(READ - 1)).is_some());
-    assert_eq!(unpack(&inside(READ)), None);
+    assert!(unpack(&inside(DEFAULT - 1)).is_some());
+    assert_eq!(unpack(&inside(DEFAULT)), None);
+}
+
+/// Returns the result of `work`. In the meantime, `other` runs its loop on a
+/// separate thread.
+fn while_running<T>(other: &mut Portal<LocalEther>, work: impl FnOnce() -> T) -> T {
+    let (working, done) = mpsc::channel::<()>();
+    thread::scope(|scope| {
+        // It is dropped when `work` returns or panics, and the loop ends.
+        let _working = working;
+        scope.spawn(move || {
+            while done.try_recv() == Err(TryRecvError::Empty) {
+                other.step(TURN);
+            }
+        });
+        work()
+    })
+}
+
+/// Makes calls from `caller`, whose limit is `limits[0]`, to a side whose limit
+/// is `limits[1]`. Asserts that a payload and a result pass up to the lower
+/// limit, and that one level more fails only its call.
+fn check_calls(caller: &mut Portal<LocalEther>, connection: u32, limits: [usize; 2]) {
+    let [limit, other_limit] = limits;
+    let lower = limit.min(other_limit);
+    // A side does not send a value that is nested deeper than its own limit, and
+    // does not read one that the other side sent.
+    let refused = |value: &str, sender_limit: usize| {
+        if sender_limit > lower {
+            UNREADABLE.to_string()
+        } else {
+            format!("failed: the {value} is nested deeper than {lower} levels")
+        }
+    };
+    for nested in [Nested::Lists, Nested::Maps] {
+        let passes = ("echo", lower, Ok(Some(nested.value(lower))));
+        for (action, levels, expected) in [
+            passes.clone(),
+            ("echo", lower + 1, Err(refused("payload", limit))),
+            passes.clone(),
+            ("wrap", lower, Err(refused("result", other_limit))),
+            passes,
+        ] {
+            let payload = Some(nested.value(levels));
+            let result = caller.call_within(connection, action, payload, TIMEOUT);
+            let result = result.map_err(|error| error.to_string());
+            assert_eq!(result, expected, "{action}, {limit} and {other_limit}");
+        }
+    }
+}
+
+/// Makes calls between a host and a visitor with these limits, or with the
+/// default one for `None`, in both directions, with each built-in packager.
+fn check_limits(host_limit: Option<usize>, visitor_limit: Option<usize>) {
+    // Each side provides two actions: `echo` returns its payload, and `wrap`
+    // returns it inside a list, which is one more level.
+    let echo = |payload: Option<Value>| Ok(payload);
+    let wrap = |payload: Option<Value>| Ok(payload.map(|value| Value::Array(vec![value])));
+    for json_link in [false, true] {
+        let portal = |ether, limit: Option<usize>| {
+            let mut portal = Portal::new(ether);
+            if json_link {
+                portal = portal.packager(Json);
+            }
+            match limit {
+                Some(levels) => portal.max_depth(levels),
+                None => portal,
+            }
+        };
+        let mut medium = LocalEther::new();
+        let mut alice = portal(medium.peer(501), visitor_limit);
+        let mut host = portal(medium, host_limit);
+        let (opened, came) = mpsc::channel();
+        let sensor = Exposing::new("sensor")
+            .allow(Allow::Everyone)
+            .action("echo", move |payload, _| echo(payload))
+            .action("wrap", move |payload, _| wrap(payload))
+            .on_open(move |visitor| opened.send(visitor.connection).unwrap());
+        host.expose(sensor).unwrap();
+        let entering = Opening::new("sensor")
+            .action("echo", echo)
+            .action("wrap", wrap);
+        let sensor = while_running(&mut host, || alice.open(entering)).unwrap();
+        let [hosts, visitors] = [host_limit, visitor_limit].map(|limit| limit.unwrap_or(DEFAULT));
+        while_running(&mut host, || {
+            check_calls(&mut alice, sensor, [visitors, hosts])
+        });
+        let visitor = came.try_recv().unwrap();
+        while_running(&mut alice, || {
+            check_calls(&mut host, visitor, [hosts, visitors])
+        });
+    }
 }
 
 #[test]
-fn a_call_with_a_payload_or_a_result_of_65_levels_fails_and_the_next_call_succeeds() {
-    for json_link in [false, true] {
-        let mut medium = LocalEther::new();
-        let end = medium.peer(501);
-        let (mut host, mut alice) = (Portal::new(medium), Portal::new(end));
-        if json_link {
-            (host, alice) = (host.packager(Json), alice.packager(Json));
-        }
-        let sensor = Exposing::new("sensor").allow(Allow::Everyone).action(
-            "levels",
-            |levels, _| match levels {
-                Some(Value::Number(levels)) => {
-                    let levels = levels.as_u64().unwrap() as usize;
-                    Ok(Some(Nested::Lists.value(levels)))
-                }
-                payload => Ok(payload),
-            },
-        );
-        host.expose(sensor).unwrap();
-        // The host runs until its medium closes, when the visitor is dropped.
-        let host = thread::spawn(move || host.run());
-        let sensor = alice.open("sensor").unwrap();
-        let mut call = |payload| {
-            let result = alice.call_within(sensor, "levels", Some(payload), TIMEOUT);
-            result.map_err(|error| error.to_string())
-        };
-        let deepest = Nested::Lists.value(READ);
-        for _ in 0..2 {
-            assert_eq!(call(deepest.clone()), Ok(Some(deepest.clone())));
-            assert_eq!(call(json!(READ)), Ok(Some(deepest.clone())));
-            let payload = call(Nested::Lists.value(READ + 1));
-            let refused = "failed: the payload is nested deeper than 64 levels";
-            assert_eq!(payload, Err(refused.to_string()));
-            let result = call(json!(READ + 1)).unwrap_err();
-            assert!(result.starts_with("failed: "), "{result}");
-        }
-        drop(alice);
-        host.join().unwrap();
+fn by_default_a_value_of_64_levels_passes_between_two_portals_and_one_of_65_fails_only_its_call() {
+    check_limits(None, None);
+}
+
+#[test]
+fn with_a_limit_a_value_passes_up_to_it_and_one_level_more_fails_only_its_call() {
+    for levels in [1, 4, MAX_DEPTH] {
+        check_limits(Some(levels), Some(levels));
     }
+}
+
+#[test]
+fn between_two_limits_a_value_passes_up_to_the_lower_one_and_a_deeper_one_fails_only_its_call() {
+    check_limits(Some(4), Some(MAX_DEPTH));
+    check_limits(Some(MAX_DEPTH), Some(4));
 }
