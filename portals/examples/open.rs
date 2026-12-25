@@ -20,9 +20,9 @@ fn main() {
 
 fn greet(program: &str) -> Result<(), Box<dyn Error>> {
     let mut portal = Portal::new(ProgramEther::start(Command::new(program))?);
-    let greeter = portal.enter("greeter")?;
+    let greeter = portal.open("greeter")?;
     let greeting = portal.call(greeter, "hello", None)?;
     println!("{}", greeting.unwrap_or_default());
-    portal.leave(greeter);
+    portal.close(greeter);
     Ok(())
 }

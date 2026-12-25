@@ -14,8 +14,9 @@
 
 use std::any::Any;
 
-use serde_json::Value;
+use serde_json::{Deserializer, Value};
 
+use crate::value::{MAX_DEPTH, nests_within};
 use crate::{converted, sys};
 
 /// The largest size of a conversion's result per byte of input, as bounded
@@ -25,6 +26,16 @@ use crate::{converted, sys};
 const TEXT_SIZE: usize = 15;
 const FRAME_SIZE: usize = 3;
 
+/// How deep the JSON text of a frame can be nested for `serde_json` to parse or
+/// write it.
+///
+/// A frame has 3 levels around a payload. The other levels are for a payload
+/// that is nested deeper than [`MAX_DEPTH`]: its frame is still read, so only
+/// its call fails. The limit is not higher because `serde_json` calls itself for
+/// each level: in a build without optimisation, this many levels use up to
+/// half of the 2 MB of stack that a thread has by default.
+const TEXT_DEPTH: usize = MAX_DEPTH + 64;
+
 /// Packs the frames of a link, and unpacks what arrives on it.
 ///
 /// The unpacked frame is a [`Value`] in the shape that the paradigm defines:
@@ -33,6 +44,10 @@ const FRAME_SIZE: usize = 3;
 /// `{ index, reply, error: { code, message } }`. A packager applies no rule
 /// of the paradigm and decides nothing about the frame: it only changes its
 /// form. Both ends of a link must use the same packager.
+///
+/// A frame of another version is unpacked as `{ v, from, to }`, where `v` has
+/// any value. The core reads only its two ids, as
+/// [`Core::arrive`](crate::Core::arrive) describes.
 ///
 /// [`Cbor`] and [`Json`] are built in. A portal's packager is set with
 /// [`Portal::packager`](crate::Portal::packager), and an application that
@@ -46,7 +61,8 @@ pub trait Packager: Any {
     fn pack(&self, frame: &Value) -> Option<Vec<u8>>;
     /// Unpacks data that arrived.
     ///
-    /// Returns `None` if it is not a frame.
+    /// Returns `None` if it is not a frame. The core can respond to a frame of
+    /// another version only if this method unpacks it.
     fn unpack(&self, data: &[u8]) -> Option<Value>;
 }
 
@@ -55,7 +71,10 @@ pub trait Packager: Any {
 ///
 /// It is the default packager of a portal. The library passes its frames
 /// between a link and the core untouched, and the core drops bytes that are
-/// not a frame.
+/// not a frame. Like [`Json`], it does not pack a frame with a payload nested
+/// deeper than [`MAX_DEPTH`] levels. [`unpack`](Packager::unpack) returns
+/// `None` for a frame of another version, so a custom packager that calls it
+/// drops such a frame.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cbor;
 
@@ -73,18 +92,55 @@ impl Packager for Cbor {
 ///
 /// The library converts frames between this text and the core's bytes with
 /// the two conversion functions of the C library. JSON is read strictly, as
-/// RFC 8259 defines it.
+/// RFC 8259 defines it. [`pack`](Packager::pack) returns `None` for a frame
+/// with a payload nested deeper than [`MAX_DEPTH`] levels, and
+/// [`unpack`](Packager::unpack) for text nested deeper than 320 levels.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Json;
 
 impl Packager for Json {
     fn pack(&self, frame: &Value) -> Option<Vec<u8>> {
-        serde_json::to_vec(frame).ok()
+        // A payload is inside an entry, in the queue, in the frame.
+        let around = if frame["queue"].is_array() { 3 } else { 0 };
+        text(frame, around + MAX_DEPTH)
     }
 
     fn unpack(&self, data: &[u8]) -> Option<Value> {
-        serde_json::from_slice(data).ok()
+        if !text_nests_within(data, TEXT_DEPTH) {
+            return None;
+        }
+        let mut reader = Deserializer::from_slice(data);
+        // Its own limit is 127 levels.
+        reader.disable_recursion_limit();
+        let mut values = reader.into_iter();
+        let frame = values.next()?.ok()?;
+        values.next().is_none().then_some(frame)
     }
+}
+
+/// Returns whether arrays and objects are nested at most `levels` deep in a
+/// JSON text. In text that is not JSON, the levels are counted correctly up to
+/// the first error, where a parser stops.
+fn text_nests_within(text: &[u8], levels: usize) -> bool {
+    let (mut depth, mut in_string, mut escaped) = (0_usize, false, false);
+    text.iter().all(|byte| {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => in_string = !in_string,
+            b'[' | b'{' if !in_string => depth += 1,
+            b']' | b'}' if !in_string => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth <= levels
+    })
+}
+
+/// Returns the JSON text of a frame, or `None` if it nests deeper than
+/// `levels`. Without the limit, a deep value would overflow the stack.
+fn text(frame: &Value, levels: usize) -> Option<Vec<u8>> {
+    let packed = nests_within(frame, levels).then(|| serde_json::to_vec(frame));
+    packed?.ok()
 }
 
 /// Unpacks data that arrived on a link, with the link's packager, into the
@@ -92,8 +148,17 @@ impl Packager for Json {
 ///
 /// Returns `None` if the data is not a frame, and the caller drops the data.
 /// A frame with a part that cannot be read is unpacked, and the core applies
-/// the paradigm's rules to that part. [`Cbor`] passes any data through, and
+/// the paradigm's rules to that part. With [`Json`], a payload that is nested
+/// deeper than [`MAX_DEPTH`] levels, or that holds a number too large for a
+/// 64-bit float, is not such a part: it becomes bytes that
+/// [`unpack`](crate::unpack) does not read, so only its call fails, and the
+/// connection stays open. Text nested deeper than 1,024 levels is not a frame.
+/// The same applies to a frame that a custom packager unpacked, except that it
+/// can be nested at most 320 levels deep. [`Cbor`] passes any data through, and
 /// the core drops data that is not a frame.
+///
+/// A frame of another version is unpacked too, and
+/// [`Core::arrive`](crate::Core::arrive) describes what the core does with it.
 pub fn unpack_frame(packager: &dyn Packager, data: &[u8]) -> Option<Vec<u8>> {
     let any: &dyn Any = packager;
     if any.is::<Cbor>() {
@@ -105,7 +170,9 @@ pub fn unpack_frame(packager: &dyn Packager, data: &[u8]) -> Option<Vec<u8>> {
             FRAME_SIZE * data.len(),
         )
     } else {
-        unpack_frame(&Json, &Json.pack(&packager.unpack(data)?)?)
+        // A payload that is nested too deep stays in the text, so it is
+        // converted in the same way as one that arrives as text.
+        unpack_frame(&Json, &text(&packager.unpack(data)?, TEXT_DEPTH)?)
     }
 }
 
@@ -113,7 +180,8 @@ pub fn unpack_frame(packager: &dyn Packager, data: &[u8]) -> Option<Vec<u8>> {
 /// packager of its link, into the form that the link carries.
 ///
 /// Returns `None` if the frame cannot be packed. With [`Json`], that is a
-/// frame with a call whose payload has no JSON form.
+/// frame with a call whose payload has no JSON form, such as one that is nested
+/// deeper than [`MAX_DEPTH`] levels.
 pub fn pack_frame(packager: &dyn Packager, frame: &[u8]) -> Option<Vec<u8>> {
     let any: &dyn Any = packager;
     if any.is::<Cbor>() {

@@ -1,4 +1,4 @@
-# The tests of both crates, on every push to main and on every pull request.
+# The tests of every crate, on every push to main and on every pull request.
 name: CI
 
 on:
@@ -22,11 +22,15 @@ jobs:
         with:
           submodules: recursive
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # The encryption is held to shared test vectors, which are in a repository of their own.
+      - name: Fetch the end-to-end encryption test vectors
+        run: git clone --depth 1 https://github.com/ceil-portals/e2ee-vectors.git "$RUNNER_TEMP/e2ee-vectors"
       # The packagers are held to the paradigm's cases, which are in a repository of their own.
       - name: Fetch the paradigm
-        run: git clone --depth 1 https://github.com/ceil-portals/portals-paradigm.git "$RUNNER_TEMP/portals-paradigm"
+        run: git clone --depth 1 --branch release-0.2.0 https://github.com/ceil-portals/portals-paradigm.git "$RUNNER_TEMP/portals-paradigm"
       - run: cargo test --workspace --locked
         env:
           PARADIGM: ${{ runner.temp }}/portals-paradigm
+          E2EE_VECTORS: ${{ runner.temp }}/e2ee-vectors
       # What a release uploads: each crate packed, and built from its own tarball, and nothing sent.
       - run: cargo package --workspace --locked

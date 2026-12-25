@@ -16,12 +16,24 @@
 //! Reading also accepts a 32-bit float, and a byte string as a list of its
 //! bytes as numbers. A float that is NaN or infinite reads as null. Anything
 //! else, bytes left over after the value, and lists and maps nested deeper
-//! than [`DEPTH`] are not read.
+//! than the limit are not read. The limit is [`DEPTH`] unless the application
+//! sets another one. The other libraries have the same default.
 
 use serde_json::{Map, Number, Value};
 
-/// How deep lists and maps may nest in a value that is read.
-const DEPTH: usize = 64;
+/// How deep lists and maps can be nested in a payload or a result, unless the
+/// application sets another limit.
+pub(crate) const DEPTH: usize = 64;
+
+/// The highest limit that [`Portal::max_depth`](crate::Portal::max_depth) and
+/// [`unpack_within`] accept for how deep lists and maps are nested, and the
+/// limit of the packagers.
+///
+/// `serde_json` calls itself for each level when it parses, copies, compares or
+/// drops a value. In a build without optimisation, each level uses up to about
+/// 3 KB of the stack, and a thread has 2 MB by default.
+// `PORTAL_JSON_DEPTH` in `portals-sys/build.rs` must be the same number.
+pub const MAX_DEPTH: usize = 256;
 
 /// Two to the power of 64: the smallest integer that a `u64` cannot hold.
 const PAST_U64: f64 = 18_446_744_073_709_551_616.0;
@@ -30,7 +42,8 @@ const PAST_U64: f64 = 18_446_744_073_709_551_616.0;
 ///
 /// The members of a map are written in the map's own order.
 pub fn pack(value: &Value) -> Vec<u8> {
-    let mut out = Vec::new();
+    // One allocation holds the bytes of most values.
+    let mut out = Vec::with_capacity(64);
     write(value, &mut out);
     out
 }
@@ -57,28 +70,37 @@ fn head(major: u8, number: u64, out: &mut Vec<u8>) {
     }
 }
 
+/// Writes a value. The items and members that are left to write are kept in a
+/// list and not on the stack, so a value can be nested to any depth.
 fn write(value: &Value, out: &mut Vec<u8>) {
-    match value {
-        Value::Null => out.push(0xf6),
-        Value::Bool(truth) => out.push(if *truth { 0xf5 } else { 0xf4 }),
-        Value::Number(number) => write_number(number, out),
-        Value::String(text) => {
-            head(3, text.len() as u64, out);
-            out.extend(text.as_bytes());
+    let (mut left, mut next) = (Vec::new(), Some((None, value)));
+    while let Some((key, value)) = next {
+        if let Some(key) = key {
+            write_text(key, out);
         }
-        Value::Array(items) => {
-            head(4, items.len() as u64, out);
-            items.iter().for_each(|item| write(item, out));
-        }
-        Value::Object(members) => {
-            head(5, members.len() as u64, out);
-            for (key, member) in members {
-                head(3, key.len() as u64, out);
-                out.extend(key.as_bytes());
-                write(member, out);
+        match value {
+            Value::Null => out.push(0xf6),
+            Value::Bool(truth) => out.push(if *truth { 0xf5 } else { 0xf4 }),
+            Value::Number(number) => write_number(number, out),
+            Value::String(text) => write_text(text, out),
+            Value::Array(items) => {
+                head(4, items.len() as u64, out);
+                left.extend(items.iter().rev().map(|item| (None, item)));
+            }
+            Value::Object(members) => {
+                head(5, members.len() as u64, out);
+                let members = members.iter().rev();
+                left.extend(members.map(|(key, member)| (Some(key.as_str()), member)));
             }
         }
+        next = left.pop();
     }
+}
+
+/// Writes a string, or the key of a member.
+fn write_text(text: &str, out: &mut Vec<u8>) {
+    head(3, text.len() as u64, out);
+    out.extend(text.as_bytes());
 }
 
 /// Writes a number with no fractional part as an integer, however JSON stored
@@ -101,11 +123,35 @@ fn write_number(number: &Number, out: &mut Vec<u8>) {
     }
 }
 
+/// Returns whether lists and maps nest at most `levels` deep in `value`.
+pub(crate) fn nests_within(value: &Value, levels: usize) -> bool {
+    let inner = |value| nests_within(value, levels - 1);
+    match value {
+        Value::Array(items) => levels > 0 && items.iter().all(inner),
+        Value::Object(members) => levels > 0 && members.values().all(inner),
+        _ => true,
+    }
+}
+
 /// Returns the value in `bytes`, or `None` if they are not exactly one value
 /// that this side can read, with nothing after it.
+///
+/// Lists and maps can be nested 64 levels deep in it: [`unpack_within`] accepts
+/// another limit.
 pub fn unpack(bytes: &[u8]) -> Option<Value> {
+    unpack_within(bytes, DEPTH)
+}
+
+/// Returns the value in `bytes`, as [`unpack`] does, if lists and maps are
+/// nested at most `levels` deep in it.
+///
+/// Returns `None` for every value if `levels` is 0 or above [`MAX_DEPTH`].
+pub fn unpack_within(bytes: &[u8], levels: usize) -> Option<Value> {
+    if !(1..=MAX_DEPTH).contains(&levels) {
+        return None;
+    }
     let mut rest = bytes;
-    let value = read(&mut rest, DEPTH)?;
+    let value = read(&mut rest, levels)?;
     rest.is_empty().then_some(value)
 }
 
@@ -144,7 +190,8 @@ fn read(rest: &mut &[u8], depth: usize) -> Option<Value> {
             Ok(under) => (-1 - under).into(),
             Err(_) => float(-1.0 - number as f64),
         }),
-        2 => Some(
+        // It reads as a list, so it is one more level.
+        2 if depth > 0 => Some(
             take(rest, count?)?
                 .iter()
                 .copied()
@@ -152,7 +199,15 @@ fn read(rest: &mut &[u8], depth: usize) -> Option<Value> {
                 .collect(),
         ),
         3 => Some(String::from_utf8_lossy(take(rest, count?)?).into()),
-        4 if depth > 0 => (0..count?).map(|_| read(rest, depth - 1)).collect(),
+        // A loop, because in a build without optimisation, `collect` uses
+        // about twice as much of the stack for each level.
+        4 if depth > 0 => {
+            let mut items = Vec::new();
+            for _ in 0..count? {
+                items.push(read(rest, depth - 1)?);
+            }
+            Some(Value::Array(items))
+        }
         5 if depth > 0 => {
             let mut members = Map::new();
             for _ in 0..count? {

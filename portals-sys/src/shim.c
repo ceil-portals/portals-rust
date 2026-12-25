@@ -10,7 +10,7 @@
 // frame, one decides who may call, one handles an action, and one reports an event. None of them calls into the core.
 //
 // Every link carries frames for this side only, so there is nothing to listen for: the core responds with the ended
-// frame to a frame of a connection it does not know.
+// frame to every connection frame of a connection it does not know.
 #define _DEFAULT_SOURCE // glibc and musl declare getentropy only when a feature macro such as this one is defined
 #include "portals.h"
 #include "portals_json.h"
@@ -211,9 +211,11 @@ static void tell(const portal_event *event, portals_core *core) {
                         event->body.length);
 }
 
-// Processes a whole frame that arrived on a link, with the sender's identity as reported by the ether.
-void portals_sys_arrive(portals_core *core, uint32_t link, uint32_t who, const uint8_t *frame, size_t length) {
+// Processes a whole frame that arrived on a link, with the sender's identity as reported by the ether. `only_responds` is
+// true if this side can send on the link only in the response to a frame that arrives.
+void portals_sys_arrive(portals_core *core, uint32_t link, uint32_t who, const uint8_t *frame, size_t length, bool only_responds) {
   portal_arrival arrival = portal_arrive(link, who, frame, length);
+  arrival.piece.only_responds = only_responds;
   portal_event event;
   while (portal_next(core, &arrival, &event)) tell(&event, core);
 }
@@ -224,6 +226,14 @@ void portals_sys_link_ended(portals_core *core, uint32_t link, const char *why) 
   portal_link_ended(core, link, why, tell);
 }
 
+// Handles a medium that has closed: every connection ends as in portals_sys_link_ended, whatever its link is.
+void portals_sys_medium_closed(portals_core *core, const char *why) {
+  for (size_t i = 0; i < PORTAL_MAX_CONNECTIONS; i++) {
+    const portal_connection *c = &getFromState(core, connections)[i];
+    if (getFromState(c, handle)) portal_link_ended(core, getFromState(c, link), why, tell);
+  }
+}
+
 void portals_sys_flush(portals_core *core) {
   portal_flush(core);
 }
@@ -232,11 +242,20 @@ void portals_sys_tick(portals_core *core) {
   portal_tick(core);
 }
 
+// Marks the entries that are not acknowledged on a link to be resent at the next flush. It does what portals_sys_tick does
+// for every link, but it is no tick: no visitor becomes quiet by it.
+void portals_sys_resend(portals_core *core, uint32_t link) {
+  for (size_t i = 0; i < PORTAL_MAX_CONNECTIONS; i++) {
+    portal_connection *c = &getFromState(core, connections)[i];
+    if (getFromState(c, handle) && getFromState(c, link) == link && getFromState(c, count)) setInState(c, dirty, true);
+  }
+}
+
 // ── the visiting side ────────────────────────────────────────────────────────
 
 // Enters what another core exposes under `name`, over a link. The name is stored in a buffer that no connection of the
 // core points to. Returns 0 if the name is not an id, or no connection slot is free.
-uint32_t portals_sys_enter(portals_core *core, const char *name, uint32_t link) {
+uint32_t portals_sys_open(portals_core *core, const char *name, uint32_t link) {
   block *b = (block *)core;
   size_t length = strlen(name);
   if (length - 1u >= sizeof *b->entered - 1) return 0;
@@ -249,7 +268,7 @@ uint32_t portals_sys_enter(portals_core *core, const char *name, uint32_t link) 
     }
     if (used) continue;
     memcpy(room, name, length + 1);
-    return portal_enter(core, room, link);
+    return portal_open(core, room, link);
   }
   return 0;
 }
@@ -273,8 +292,8 @@ bool portals_sys_reply(portals_core *core, uint32_t connection, uint32_t index, 
 }
 
 // Ends a connection from this side, with the ended frame and gone. No event is reported.
-void portals_sys_leave(portals_core *core, uint32_t connection) {
-  portal_leave(core, connection);
+void portals_sys_close(portals_core *core, uint32_t connection) {
+  portal_close(core, connection);
 }
 
 // ── frames as JSON text ──────────────────────────────────────────────────────
