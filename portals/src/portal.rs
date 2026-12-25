@@ -5,21 +5,23 @@
 //! passes it to expose actions under a name and to enter a name.
 //!
 //! One thread runs a portal's loop: it polls the ether, passes what arrived
-//! to the core, sends the frames the core builds, and ticks the core once a
-//! second. The actions and the `on_` closures run inside that loop and
-//! receive plain data, so nothing they do reaches the portal.
+//! to the core, sends the frames the core builds, and ticks the core once per
+//! resend interval. The actions and the `on_` closures run inside that loop
+//! and receive plain data, so nothing they do reaches the portal.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::value::{DEPTH, nests_within};
 use crate::{
-    Allow, Arrived, Call, Cbor, Code, Core, Error, Ether, Event, Exposed, Limits, Packager, limits,
-    pack, pack_frame, unpack, unpack_frame,
+    Allow, Arrived, Call, Cbor, Code, Core, Error, Ether, Event, Exposed, Limits, Packager,
+    described, forbidden, limits, pack, pack_frame, unpack, unpack_frame,
 };
 
-/// How often the portal ticks its core.
+/// The default resend interval, and the longest wait of one iteration of
+/// [`Portal::run`].
 const SECOND: Duration = Duration::from_secs(1);
 
 /// The reason given to every connection that ends because the ether closed.
@@ -52,7 +54,7 @@ pub struct Visitor {
     /// identifies nobody.
     pub who: u32,
     /// Its connection: [`Portal::call`] calls an action that the visitor
-    /// provides on it, and [`Portal::leave`] ends it.
+    /// provides on it, or `@describe`, and [`Portal::close`] ends it.
     pub connection: u32,
 }
 
@@ -91,7 +93,7 @@ impl Exposing {
         self
     }
 
-    /// Sets its type, such as `env`. `@describe` then reports the type and
+    /// Sets its type, such as `space`. `@describe` then reports the type and
     /// lists no actions.
     pub fn kind(mut self, text: impl Into<String>) -> Exposing {
         self.kind = Some(text.into());
@@ -104,7 +106,8 @@ impl Exposing {
         self
     }
 
-    /// Adds an action, `name`, handled by `act`.
+    /// Adds an action, `name`, handled by `act`. The name must not be empty or
+    /// start with `@`: [`Portal::expose`] returns an error if it is or does.
     ///
     /// `act` is called with the payload (`None` if there is none) and the
     /// visitor that called, and its return value is the result of the call: a
@@ -131,32 +134,39 @@ impl Exposing {
     }
 
     /// Called when a visitor's connection ends, with the reason, unless this
-    /// side ended it with [`Portal::leave`] or [`Portal::unexpose`].
+    /// side ended it with [`Portal::close`] or [`Portal::unexpose`].
     pub fn on_close(mut self, told: impl FnMut(&Visitor, &Error) + Send + 'static) -> Exposing {
         self.on_close = Some(Box::new(told));
         self
     }
 }
 
-/// Options for entering a name, for [`Portal::enter`].
+/// Options for entering a name, for [`Portal::open`].
 ///
-/// They set the actions this side provides for the host to call back, how
-/// long it waits to be accepted, the link it enters over, and the callback
-/// for when the visit ends. A plain `&str` is the name with default options.
-pub struct Entering {
+/// They set what this side provides: the actions for the host to call back,
+/// and the description and the type that its reply to `@describe` reports.
+/// They also set how long it waits to be accepted, the link it enters over,
+/// and the callback for when the visit ends. A plain `&str` is the name with
+/// default options.
+pub struct Opening {
     name: String,
+    description: Option<String>,
+    kind: Option<String>,
     actions: HashMap<String, Brought>,
     timeout: Duration,
     link: u32,
     on_close: Option<OnVisitClose>,
 }
 
-impl Entering {
+impl Opening {
     /// Creates options for entering `name`, which must be an id: no actions,
-    /// a wait of 10 seconds to be accepted, and link 1.
-    pub fn new(name: impl Into<String>) -> Entering {
-        Entering {
+    /// no description, no type, a wait of 10 seconds to be accepted, and
+    /// link 1.
+    pub fn new(name: impl Into<String>) -> Opening {
+        Opening {
             name: name.into(),
+            description: None,
+            kind: None,
             actions: HashMap::new(),
             timeout: Duration::from_secs(10),
             link: 1,
@@ -164,17 +174,33 @@ impl Entering {
         }
     }
 
-    /// Adds an action that this side provides, `name`, handled by `act`.
+    /// Sets a human-readable description of what this side provides, which
+    /// `@describe` reports.
+    pub fn description(mut self, text: impl Into<String>) -> Opening {
+        self.description = Some(text.into());
+        self
+    }
+
+    /// Sets the type of what this side provides, such as `space`. `@describe`
+    /// then reports the type and lists no actions.
+    pub fn kind(mut self, text: impl Into<String>) -> Opening {
+        self.kind = Some(text.into());
+        self
+    }
+
+    /// Adds an action that this side provides, `name`, handled by `act`. The
+    /// name must not be empty or start with `@`: [`Portal::open`] returns an
+    /// error if it is or does.
     ///
     /// `act` is called with the payload of the host's call (`None` if there is
     /// none), and its return value is the result of that call, as for an
     /// action of [`Exposing`]. A call to an action that this side does not
-    /// provide is unknown.
+    /// provide is unknown. `@describe` lists the action, unless a type is set.
     pub fn action(
         mut self,
         name: impl Into<String>,
         act: impl FnMut(Option<Value>) -> Result<Option<Value>, Error> + Send + 'static,
-    ) -> Entering {
+    ) -> Opening {
         self.actions.insert(name.into(), Box::new(act));
         self
     }
@@ -183,28 +209,28 @@ impl Entering {
     ///
     /// When it expires, this side leaves, so that nothing of the visit remains
     /// on the other side, and the error is timeout.
-    pub fn timeout(mut self, timeout: Duration) -> Entering {
+    pub fn timeout(mut self, timeout: Duration) -> Opening {
         self.timeout = timeout;
         self
     }
 
     /// Sets the link of the ether to enter over.
-    pub fn link(mut self, link: u32) -> Entering {
+    pub fn link(mut self, link: u32) -> Opening {
         self.link = link;
         self
     }
 
     /// Called when the visit ends, with the reason, unless this side ended it
-    /// with [`Portal::leave`].
-    pub fn on_close(mut self, told: impl FnMut(&Error) + Send + 'static) -> Entering {
+    /// with [`Portal::close`].
+    pub fn on_close(mut self, told: impl FnMut(&Error) + Send + 'static) -> Opening {
         self.on_close = Some(Box::new(told));
         self
     }
 }
 
-impl From<&str> for Entering {
-    fn from(name: &str) -> Entering {
-        Entering::new(name)
+impl From<&str> for Opening {
+    fn from(name: &str) -> Opening {
+        Opening::new(name)
     }
 }
 
@@ -253,7 +279,7 @@ fn id(name: &str) -> Result<(), Error> {
 /// It exposes actions under names, enters names that other cores expose and
 /// calls their actions, and runs its own loop. One portal serves one ether,
 /// and one thread runs it: [`Portal::run`] or [`Portal::step`], and
-/// [`Portal::enter`] and [`Portal::call`] while they wait, so that this side
+/// [`Portal::open`] and [`Portal::call`] while they wait, so that this side
 /// keeps replying to calls to the names it exposes. It can be moved to
 /// another thread if its ether can.
 ///
@@ -261,9 +287,10 @@ fn id(name: &str) -> Result<(), Error> {
 /// unpack every frame that arrives. The default packager is [`Cbor`], and
 /// [`Portal::packager`] sets another.
 ///
-/// It has its own timer: it ticks the core once a second, so entries that the
-/// other side has not acknowledged are resent, and how long a visitor has
-/// been quiet is counted in seconds. When a link of the ether ends, every
+/// It has its own timer: once a second, or at the interval that
+/// [`Portal::resend_interval`] sets, it ticks the core, so entries that the
+/// other side has not acknowledged are resent, and how long a visitor has been
+/// quiet is counted in these intervals. When a link of the ether ends, every
 /// connection on it ends with [`Code::Gone`] and the ether's reason; when the
 /// ether closes, every connection ends with [`Code::Gone`] too.
 ///
@@ -282,16 +309,15 @@ pub struct Portal<E> {
     visitors: HashMap<u32, Visitor>,
     /// The visits of this side, entering or open, keyed by their connection.
     visits: HashMap<u32, Visit>,
-    /// The links that a frame arrived on or a visit entered over, and that
-    /// have not ended.
-    links: HashSet<u32>,
-    /// What the single waiting `enter` or `call` is waiting for: its
+    /// What the single waiting `open` or `call` is waiting for: its
     /// connection, and the call's index, or 0 for being accepted.
     awaited: Option<(u32, u32)>,
     /// The result of that wait, once there is one.
     outcome: Option<Result<Option<Value>, Error>>,
-    /// When the core ticks next.
-    tick: Instant,
+    /// How often the core ticks.
+    interval: Duration,
+    /// When the core last ticked, or when the portal was created.
+    ticked: Instant,
     /// Whether the ether has closed.
     over: bool,
 }
@@ -311,10 +337,10 @@ impl<E: Ether> Portal<E> {
             names: HashMap::new(),
             visitors: HashMap::new(),
             visits: HashMap::new(),
-            links: HashSet::new(),
             awaited: None,
             outcome: None,
-            tick: Instant::now() + SECOND,
+            interval: SECOND,
+            ticked: Instant::now(),
             over: false,
         }
     }
@@ -327,6 +353,26 @@ impl<E: Ether> Portal<E> {
     /// packed is lost, like a frame that the ether cannot send.
     pub fn packager(mut self, packager: impl Packager + Send) -> Portal<E> {
         self.packager = Box::new(packager);
+        self
+    }
+
+    /// Sets how often the portal resends the calls and replies that the other
+    /// side has not acknowledged, and returns the portal. Default: one second.
+    ///
+    /// `interval` must be longer than the round-trip time of the medium.
+    /// Otherwise, the portal also resends what the other side has already
+    /// received. A visitor from which no frame arrived for eight intervals is
+    /// quiet: a new visitor replaces it when no slot is free.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `interval` is zero.
+    pub fn resend_interval(mut self, interval: Duration) -> Portal<E> {
+        assert!(
+            !interval.is_zero(),
+            "the resend interval must be above zero"
+        );
+        self.interval = interval;
         self
     }
 
@@ -343,6 +389,7 @@ impl<E: Ether> Portal<E> {
     /// - the name is not an id;
     /// - the name is already exposed;
     /// - the description, the type or the name of an action contains a NUL;
+    /// - the name of an action is empty or starts with `@`;
     /// - no slot is free.
     pub fn expose(&mut self, exposing: Exposing) -> Result<(), Error> {
         let Exposing {
@@ -384,6 +431,8 @@ impl<E: Ether> Portal<E> {
             "the type contains a NUL".into()
         } else if listed.iter().any(|action| action.contains('\0')) {
             "the name of an action contains a NUL".into()
+        } else if let Some(why) = listed.iter().find_map(|action| forbidden(action)) {
+            why.into()
         } else if !self.core.expose(&name, exposed, act) {
             let limit = limits().names;
             format!("limit reached: a core can expose at most {limit} names")
@@ -411,7 +460,11 @@ impl<E: Ether> Portal<E> {
     /// Enters what another side exposes under a name, and blocks until the
     /// host accepts this side.
     ///
-    /// Returns the connection, for [`Portal::call`] and [`Portal::leave`].
+    /// Returns the connection, for [`Portal::call`] and [`Portal::close`].
+    /// This side replies to `@describe` from the host with what it provides,
+    /// as a host's reply describes what it exposes but with no `id`: the
+    /// description, or an empty string if there is none, the type if there is
+    /// one, and an empty map for each action, or none if there is a type.
     ///
     /// # Errors
     ///
@@ -421,24 +474,38 @@ impl<E: Ether> Portal<E> {
     /// - [`Code::Timeout`] if this side was not accepted within its timeout,
     ///   in which case it has left.
     /// - [`Code::Failed`], with a message that names the cause, if the name is
-    ///   not an id or no slot is free.
-    pub fn enter(&mut self, entering: impl Into<Entering>) -> Result<u32, Error> {
-        let Entering {
+    ///   not an id, the name of an action is empty or starts with `@`, or no
+    ///   slot is free.
+    pub fn open(&mut self, entering: impl Into<Opening>) -> Result<u32, Error> {
+        let Opening {
             name,
+            description,
+            kind,
             mut actions,
             timeout,
             link,
             on_close,
         } = entering.into();
         id(&name)?;
+        if let Some(why) = actions.keys().find_map(|action| forbidden(action)) {
+            return Err(Error {
+                code: Code::Failed,
+                message: why.into(),
+            });
+        }
+        let listed = actions.keys().map(String::as_str);
+        let provided = described(description.as_deref(), kind.as_deref(), listed);
         let act = move |call: Call<'_>| {
+            if call.action == "@describe" {
+                return Ok(provided.clone());
+            }
             let action = actions
                 .get_mut(call.action)
                 .ok_or_else(|| Error::from(Code::Unknown))?;
             let given = action(value(call.payload)?)?;
             Ok(given.as_ref().map_or_else(Vec::new, pack))
         };
-        let Some(connection) = self.core.enter_with(&name, link, act) else {
+        let Some(connection) = self.core.open_with(&name, link, act) else {
             let limit = limits().connections;
             let message = format!("limit reached: a core can hold at most {limit} connections");
             return Err(Error {
@@ -446,7 +513,6 @@ impl<E: Ether> Portal<E> {
                 message,
             });
         };
-        self.links.insert(link);
         self.visits.insert(
             connection,
             Visit {
@@ -459,7 +525,7 @@ impl<E: Ether> Portal<E> {
         match outcome {
             Ok(_) => Ok(connection),
             Err(error) => {
-                self.leave(connection);
+                self.close(connection);
                 Err(error)
             }
         }
@@ -469,8 +535,9 @@ impl<E: Ether> Portal<E> {
     /// as the connection is open.
     ///
     /// On a visit of this side, it calls an action of the host; on a
-    /// visitor's connection, it calls an action that the visitor provides.
-    /// Returns the value, or `None` for no value.
+    /// visitor's connection, it calls an action that the visitor provides, or
+    /// `@describe`, which returns the visitor's description. Returns the
+    /// value, or `None` for no value.
     ///
     /// # Errors
     ///
@@ -479,9 +546,12 @@ impl<E: Ether> Portal<E> {
     /// - [`Code::Gone`] if the connection ended while the call was waiting,
     ///   with the reason, or if the connection was not open.
     /// - [`Code::Failed`], with a message that names the cause, if:
-    ///   - the action's name contains a NUL;
-    ///   - this side is the host and the name starts with `@`, which a host
-    ///     does not call on its visitor;
+    ///   - the action's name is empty or contains a NUL;
+    ///   - this side is the host and the name starts with `@` and is not
+    ///     `@describe`, the one reserved name that a host calls on its
+    ///     visitor;
+    ///   - lists and maps nest deeper than 64 levels in the payload, which no
+    ///     side reads;
     ///   - the payload and the action's name do not fit in a frame together
     ///     with the rest of what it carries;
     ///   - there is no space for the call right now, as a connection holds
@@ -520,10 +590,17 @@ impl<E: Ether> Portal<E> {
         let packed = payload.as_ref().map(pack);
         let size = packed.as_ref().map_or(0, Vec::len) + action.len();
         let Limits { frame, queue, .. } = limits();
-        let message = if action.contains('\0') {
+        let message = if action.is_empty() {
+            "the name of the action is empty".into()
+        } else if action.contains('\0') {
             "the name of the action contains a NUL".into()
-        } else if self.visitors.contains_key(&connection) && action.starts_with('@') {
-            "a host cannot call a name that starts with @ on a visitor".into()
+        } else if self.visitors.contains_key(&connection)
+            && action.starts_with('@')
+            && action != "@describe"
+        {
+            "a host cannot call a name that starts with @ on a visitor, except @describe".into()
+        } else if payload.is_some_and(|payload| !nests_within(&payload, DEPTH)) {
+            format!("the payload is nested deeper than {DEPTH} levels")
         } else if let Some(index) = self.core.call(connection, action, packed.as_deref()) {
             self.send();
             return self.wait(connection, index, Instant::now().checked_add(timeout));
@@ -546,8 +623,8 @@ impl<E: Ether> Portal<E> {
     ///
     /// The other side receives the ended frame, and no callback on this side
     /// is called for it.
-    pub fn leave(&mut self, connection: u32) {
-        self.core.leave(connection);
+    pub fn close(&mut self, connection: u32) {
+        self.core.close(connection);
         self.visits.remove(&connection);
         self.visitors.remove(&connection);
         self.send();
@@ -557,38 +634,37 @@ impl<E: Ether> Portal<E> {
     ///
     /// It polls the ether for at most `wait`, and no longer than until the
     /// core's next tick, processes what arrived, and sends what is pending.
-    /// The core ticks once a second, whatever `wait` is. Returns false once
-    /// the ether has closed, and on every call after that.
+    /// The core ticks once per resend interval, whatever `wait` is. Returns
+    /// false once the ether has closed, and on every call after that.
     pub fn step(&mut self, wait: Duration) -> bool {
         if self.over {
             return false;
         }
         let now = Instant::now();
-        if now >= self.tick {
+        if now - self.ticked >= self.interval {
             self.core.tick();
-            self.tick = now + SECOND;
+            self.ticked = now;
             self.send();
         }
-        match self.ether.poll(wait.min(self.tick - now)) {
+        let left = self.interval - (now - self.ticked);
+        match self.ether.poll(wait.min(left)) {
             Arrived::Nothing => {}
             Arrived::Frame { link, who, frame } => {
-                self.links.insert(link);
                 if let Some(frame) = unpack_frame(self.packager.as_ref(), &frame) {
-                    let events = self.core.arrive(link, who, &frame);
+                    let only_responds = self.ether.only_responds();
+                    let events = self.core.arrive(link, who, &frame, only_responds);
                     self.told(events);
                 }
             }
+            Arrived::Resend { link } => self.core.resend(link),
             Arrived::Ended { link, why } => {
-                self.links.remove(&link);
                 let events = self.core.link_ended(link, &why);
                 self.told(events);
             }
             Arrived::Over => {
                 self.over = true;
-                for link in std::mem::take(&mut self.links) {
-                    let events = self.core.link_ended(link, OVER);
-                    self.told(events);
-                }
+                let events = self.core.medium_closed(OVER);
+                self.told(events);
             }
         }
         self.send();
@@ -646,7 +722,7 @@ impl<E: Ether> Portal<E> {
     }
 
     /// Processes the events the core reported: which connections opened and
-    /// ended, on both sides, and the result of the waiting `enter` or `call`.
+    /// ended, on both sides, and the result of the waiting `open` or `call`.
     fn told(&mut self, events: Vec<Event>) {
         for event in events {
             match event {
@@ -691,7 +767,9 @@ impl<E: Ether> Portal<E> {
                         Some((awaited, 0)) if awaited == connection => {
                             self.outcome = Some(Err(error));
                         }
-                        Some((awaited, _)) if awaited == connection => {
+                        // A reply earlier in the same frame is the call's
+                        // result.
+                        Some((awaited, _)) if awaited == connection && self.outcome.is_none() => {
                             self.outcome = Some(Err(Error {
                                 code: Code::Gone,
                                 message: error.message,

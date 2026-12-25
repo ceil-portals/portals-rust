@@ -13,12 +13,13 @@ const CORE: &str = "portals-c/core/src";
 const JSON: &str = "portals-c/packager-json/src";
 
 /// The core's limits, the same for every program that uses the crate. A frame
-/// is prefixed with a 2-byte length, which holds at most 65,535, and the core
-/// requires its queue to be smaller than 65,536.
+/// of 65,510 bytes is the largest that the end-to-end encryption for a relay
+/// accepts, and on a stream it fits behind its 2-byte length. The core requires
+/// its queue to be smaller than 65,536 bytes.
 const LIMITS: [(&str, &str); 4] = [
     ("PORTAL_MAX_EXPOSED", "32"),
     ("PORTAL_MAX_CONNECTIONS", "64"),
-    ("PORTAL_FRAME_SIZE", "65535"),
+    ("PORTAL_FRAME_SIZE", "65510"),
     ("PORTAL_QUEUE_SIZE", "65535"),
 ];
 

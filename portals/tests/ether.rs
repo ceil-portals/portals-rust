@@ -6,11 +6,14 @@
 //! limit.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +29,8 @@ const LIMIT: Duration = Duration::from_secs(5);
 const AWHILE: Duration = Duration::from_millis(50);
 /// How long a program is given to exit once its input is closed.
 const GRACE: Duration = Duration::from_millis(500);
+/// How many frames that arrived on a stream can wait for `poll`.
+const WAITING: usize = 256;
 /// Set for the run of these tests that the standard error test starts as its
 /// child process.
 const CHILD: &str = "PORTALS_TEST_CHILD";
@@ -82,7 +87,7 @@ fn told(core: &mut Core, ether: &mut impl Ether) -> Vec<Event> {
         }
         match ether.poll(until.saturating_duration_since(Instant::now())) {
             Arrived::Frame { link, who, frame } => {
-                let events = core.arrive(link, who, &frame);
+                let events = core.arrive(link, who, &frame, false);
                 if !events.is_empty() {
                     return events;
                 }
@@ -190,6 +195,77 @@ fn a_stream_that_closes_ends_its_link_once_and_then_is_over() {
     ether.send(StreamEther::LINK, b"to nobody");
 }
 
+/// A stream whose other side writes frames without pause. Every byte is 1, so
+/// each frame has a length of 0x0101. It counts the bytes that are read from
+/// it, and it ends after ten times as many frames as can wait.
+struct Endless(Arc<AtomicUsize>);
+
+impl Endless {
+    /// The size of a frame on the stream, with its length in front.
+    const FRAME: usize = 2 + 0x0101;
+}
+
+impl Read for Endless {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.0.load(Ordering::Relaxed) >= 10 * WAITING * Endless::FRAME {
+            return Ok(0);
+        }
+        buffer.fill(1);
+        self.0.fetch_add(buffer.len(), Ordering::Relaxed);
+        Ok(buffer.len())
+    }
+}
+
+#[test]
+fn a_stream_is_read_256_frames_ahead_of_poll_and_no_further() {
+    let read = Arc::new(AtomicUsize::new(0));
+    let mut ether = StreamEther::new(Endless(read.clone()), io::sink());
+    let bytes = |frames: usize| frames * Endless::FRAME;
+    for polled in 0..3 {
+        let until = Instant::now() + LIMIT;
+        while read.load(Ordering::Relaxed) < bytes(WAITING + polled) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The thread has stopped reading, and each poll lets it read one more
+        // frame.
+        thread::sleep(AWHILE);
+        assert_eq!(read.load(Ordering::Relaxed), bytes(WAITING + polled));
+        assert!(matches!(ether.poll(LIMIT), Arrived::Frame { .. }));
+    }
+    // During a `send` the thread may drop frames and read on, but not after it.
+    ether.send(StreamEther::LINK, b"out");
+    thread::sleep(AWHILE);
+    assert!(read.load(Ordering::Relaxed) < bytes(2 * WAITING));
+    // The thread exits once the ether is dropped, and drops its stream.
+    drop(ether);
+    let until = Instant::now() + LIMIT;
+    while Arc::strong_count(&read) > 1 {
+        assert!(Instant::now() < until, "the thread still runs");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(read.load(Ordering::Relaxed) < bytes(2 * WAITING));
+}
+
+#[test]
+fn two_sides_that_write_more_than_can_wait_at_the_same_time_do_not_block_each_other() {
+    let (near, far) = UnixStream::pair().unwrap();
+    let (wrote, done) = mpsc::channel();
+    for socket in [near, far] {
+        let (mut ether, wrote) = (StreamEther::try_from(socket).unwrap(), wrote.clone());
+        thread::spawn(move || {
+            for _ in 0..4 * WAITING {
+                ether.send(StreamEther::LINK, &[7; 1_000]);
+            }
+            let _ = wrote.send(());
+            // The other side may still be writing.
+            while let Arrived::Frame { .. } = ether.poll(LIMIT) {}
+        });
+    }
+    for _ in 0..2 {
+        assert_eq!(done.recv_timeout(LIMIT), Ok(()));
+    }
+}
+
 #[test]
 fn a_unix_socket_taken_whole_carries_frames_both_ways_and_is_shut_down_when_its_ether_is_dropped() {
     let (near, far) = UnixStream::pair().unwrap();
@@ -213,7 +289,7 @@ fn a_tcp_socket_taken_whole_carries_frames_both_ways_and_is_shut_down_when_its_e
 fn a_program_started_from_the_example_expose_is_entered_and_called_through_a_core() {
     let mut ether = ProgramEther::start(Command::new(example("expose"))).unwrap();
     let mut core = Core::new().unwrap();
-    let greeter = core.enter("greeter", StreamEther::LINK).unwrap();
+    let greeter = core.open("greeter", StreamEther::LINK).unwrap();
     assert_eq!(
         told(&mut core, &mut ether),
         [Event::Open {
@@ -231,7 +307,7 @@ fn a_program_started_from_the_example_expose_is_entered_and_called_through_a_cor
             answer: Ok(Some(pack(&json!("hello")))),
         }]
     );
-    core.leave(greeter);
+    core.close(greeter);
     for (link, frame) in core.sent() {
         ether.send(link, &frame);
     }
@@ -352,6 +428,22 @@ fn a_program_that_does_not_end_when_its_input_ends_is_gone_half_a_second_after_t
 }
 
 #[test]
+fn a_program_that_is_still_writing_when_the_ether_is_dropped_sees_its_input_close() {
+    // `yes` repeats the bytes 79 0a, which arrive as frames with a length of
+    // 0x790a. There are more of them than can wait, and `cat` exits when its
+    // input closes.
+    let bytes = 2 * WAITING * 0x790a;
+    let mut writer = Command::new("/bin/sh");
+    writer.args(["-c", &format!("yes | head -c {bytes}; exec cat")]);
+    let mut ether = ProgramEther::start(writer).unwrap();
+    assert!(matches!(ether.poll(LIMIT), Arrived::Frame { .. }));
+    // A program that never sees its input close is killed after `GRACE`.
+    let dropped = Instant::now();
+    drop(ether);
+    assert!(dropped.elapsed() < GRACE, "{:?}", dropped.elapsed());
+}
+
+#[test]
 fn the_local_ether_carries_frames_both_ways_each_peer_on_a_link_of_its_own() {
     let mut first = LocalEther::new();
     let (mut alice, mut bob) = (first.peer(501), first.peer(502));
@@ -453,6 +545,12 @@ fn a_peer_is_over_once_the_first_end_is_gone() {
     assert_eq!(peer.poll(LIMIT), Arrived::Over);
     assert_eq!(peer.poll(LIMIT), Arrived::Over);
     peer.send(1, b"to nobody");
+}
+
+#[test]
+fn an_ether_can_send_at_any_time_unless_it_states_that_it_only_responds() {
+    assert!(!LocalEther::new().only_responds());
+    assert!(!joined().0.only_responds());
 }
 
 #[test]

@@ -15,8 +15,9 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,8 +27,10 @@ use crate::frame::{read_frame, write_frame};
 ///
 /// An ether guarantees that a frame arrives whole or not at all, that
 /// [`send`] has sent the frame, or copied it, before it returns, and that
-/// [`poll`] returns within about `wait`. A link that ended is reported once.
-/// After [`Arrived::Over`], every `poll` returns `Over`.
+/// [`poll`] returns within about `wait`. It reports the same `who` for every
+/// frame of one sender, because each side of a connection drops the frames of
+/// any other sender. A link that ended is reported once. After
+/// [`Arrived::Over`], every `poll` returns `Over`.
 ///
 /// [`send`]: Ether::send
 /// [`poll`]: Ether::poll
@@ -36,6 +39,17 @@ pub trait Ether {
     fn send(&mut self, link: u32, frame: &[u8]);
     /// Checks the medium, waiting at most `wait`, and returns what arrived.
     fn poll(&mut self, wait: Duration) -> Arrived;
+    /// Returns whether this side can send only in the response to a frame that
+    /// arrives, as a server over HTTP. Default: false.
+    ///
+    /// [`send`](Ether::send) of such an ether drops each frame for which no
+    /// request is open. While calls or replies of this side wait to be
+    /// acknowledged, the core responds to every frame of their connection with
+    /// them, because the frame that carried them may have been dropped, or its
+    /// response lost.
+    fn only_responds(&self) -> bool {
+        false
+    }
 }
 
 /// The result of polling the medium.
@@ -46,6 +60,10 @@ pub enum Arrived {
     /// A whole frame arrived on a link. `who` is the sender's identity, as
     /// reported by the ether, or 0 if it identifies nobody.
     Frame { link: u32, who: u32, frame: Vec<u8> },
+    /// Frames sent on a link may have been lost, for example because a new
+    /// session has begun on an encrypted link. The portal immediately resends
+    /// what is not acknowledged there, instead of at its next resend interval.
+    Resend { link: u32 },
     /// A link has ended, with a human-readable reason.
     Ended { link: u32, why: String },
     /// The medium has closed: nothing more arrives.
@@ -66,6 +84,14 @@ pub enum Arrived {
 /// `poll` can wait with a time limit, and the thread exits when the stream
 /// ends.
 ///
+/// At most 256 frames wait for `poll`. While that many wait, the thread does
+/// not read, so the writes of the other side block once the stream's buffers
+/// are full, and it cannot use up the memory of this side. In the same way,
+/// `send` blocks while the other side does not read. During a `send`, the
+/// thread continues to read even if 256 frames wait, and drops up to 16 MB of
+/// frames: otherwise, two sides that write at the same time could block each
+/// other for good.
+///
 /// `StreamEther::try_from(socket)` takes ownership of a socket, a
 /// [`TcpStream`] or a [`UnixStream`], and returns the error if a handle to
 /// the socket cannot be created. When that ether is dropped, the socket is
@@ -77,6 +103,9 @@ pub struct StreamEther {
     /// What the reading thread passes on: each frame, then the reason the
     /// stream ended.
     heard: Receiver<Result<Vec<u8>, String>>,
+    /// How many bytes the reading thread may drop while [`WAITING`] frames
+    /// wait: 0, except during a `send`.
+    may_drop: Arc<AtomicUsize>,
     /// The sender's identity that this ether reports for every frame, or 0.
     who: u32,
     /// Shuts the socket down in both directions, for an ether that owns a
@@ -100,10 +129,11 @@ impl StreamEther {
         read: impl Read + Send + 'static,
         write: impl Write + Send + 'static,
     ) -> StreamEther {
-        let heard = reading(read, || "the stream closed".to_string());
+        let (heard, may_drop) = reading(read, || "the stream closed".to_string());
         StreamEther {
             write: Box::new(write),
             heard,
+            may_drop,
             who: 0,
             shut: None,
         }
@@ -125,8 +155,13 @@ impl StreamEther {
 
 impl Ether for StreamEther {
     fn send(&mut self, _link: u32, frame: &[u8]) {
+        // The other side may be writing too, and read nothing until its own
+        // frame is written. So the reading thread must be able to continue
+        // during the write.
+        self.may_drop.store(DROPPED, Ordering::Relaxed);
         // A frame that cannot be written is lost.
         let _ = write_frame(&mut self.write, frame);
+        self.may_drop.store(0, Ordering::Relaxed);
     }
 
     fn poll(&mut self, wait: Duration) -> Arrived {
@@ -185,24 +220,56 @@ fn taken_whole<S: Read + Write + Send + 'static>(
     Ok(ether)
 }
 
+/// How many frames that a reading thread has read can wait for `poll`: four for
+/// each connection that a core can hold.
+const WAITING: usize = 256;
+
+/// How many bytes a reading thread may drop during one `send`: the size of
+/// [`WAITING`] of the largest frames, which is more than the buffers of a
+/// stream hold by default.
+const DROPPED: usize = WAITING * 0xffff;
+
 /// Reads frames from `read` in a separate thread, and passes on each one that
 /// is not empty, then, once the stream ends, the reason that `why` returns.
-/// The thread exits when the stream ends, or at the next frame once nobody
-/// receives them.
+///
+/// While [`WAITING`] frames wait to be received, the thread does not read. The
+/// number returned with the receiver is how many bytes the thread may drop
+/// instead, so that it can continue to read. It is 0 at first. The thread exits
+/// when the stream ends, or at the next frame once nobody receives them.
 fn reading(
     mut read: impl Read + Send + 'static,
     why: impl FnOnce() -> String + Send + 'static,
-) -> Receiver<Result<Vec<u8>, String>> {
-    let (hand, heard) = mpsc::channel();
+) -> (Receiver<Result<Vec<u8>, String>>, Arc<AtomicUsize>) {
+    // The thread itself holds the last of the frames that wait.
+    let (hand, heard) = mpsc::sync_channel(WAITING - 1);
+    let may_drop = Arc::new(AtomicUsize::new(0));
+    let left = may_drop.clone();
     thread::spawn(move || {
         while let Ok(Some(frame)) = read_frame(&mut read) {
-            if !frame.is_empty() && hand.send(Ok(frame)).is_err() {
+            if frame.is_empty() {
+                continue;
+            }
+            let size = frame.len();
+            let mut passed = hand.try_send(Ok(frame));
+            // There is no space for the frame: it is dropped if it may be, and
+            // otherwise the thread waits for space.
+            while let Err(TrySendError::Full(frame)) = passed {
+                let relaxed = Ordering::Relaxed;
+                let dropped = left.try_update(relaxed, relaxed, |left| left.checked_sub(size));
+                passed = if dropped.is_ok() {
+                    Ok(())
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                    hand.try_send(frame)
+                };
+            }
+            if passed.is_err() {
                 return;
             }
         }
         let _ = hand.send(Err(why()));
     });
-    heard
+    (heard, may_drop)
 }
 
 /// How long a program is given to exit once its input is closed, and to
@@ -267,9 +334,11 @@ impl ProgramEther {
             let said = last_words.recv_timeout(GRACE).ok().flatten();
             said.unwrap_or_else(|| "the program exited".to_string())
         };
+        let (heard, may_drop) = reading(output, why);
         let stream = StreamEther {
             write: Box::new(input),
-            heard: reading(output, why),
+            heard,
+            may_drop,
             who: 0,
             shut: None,
         };
@@ -289,8 +358,11 @@ impl Ether for ProgramEther {
 
 impl Drop for ProgramEther {
     fn drop(&mut self) {
-        // Dropping the writer closes the program's standard input.
+        // Dropping the writer closes the program's standard input. A program
+        // that is still writing sees that only once its output is read, so
+        // everything it writes from now on is read and dropped.
         self.stream.write = Box::new(io::sink());
+        self.stream.may_drop.store(usize::MAX, Ordering::Relaxed);
         let ending = Instant::now() + GRACE;
         while matches!(self.program.try_wait(), Ok(None)) && Instant::now() < ending {
             thread::sleep(Duration::from_millis(10));

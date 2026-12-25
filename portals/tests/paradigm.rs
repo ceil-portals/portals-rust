@@ -75,7 +75,7 @@ fn cbor_unpacks_no_byte_string_that_is_dropped_and_a_core_drops_each_one() {
     for case in cases("dropped") {
         let (name, bytes) = (&case["name"], hex(&case["bytes"]));
         assert_eq!(Cbor.unpack(&bytes), None, "{name}");
-        assert_eq!(core.arrive(1, 0, &bytes), [], "{name}");
+        assert_eq!(core.arrive(1, 0, &bytes, false), [], "{name}");
         core.flush();
         assert_eq!(core.sent(), [], "{name}");
     }
@@ -97,7 +97,7 @@ fn count_calls(
 /// not a frame does not reach the core.
 fn deliver(core: &mut Core, frame: &Value) -> Vec<Event> {
     let frame = unpack_frame(&Json, &Json.pack(frame).unwrap());
-    frame.map_or_else(Vec::new, |frame| core.arrive(1, 0, &frame))
+    frame.map_or_else(Vec::new, |frame| core.arrive(1, 0, &frame, false))
 }
 
 /// Returns the frame that `core` sent, as text.
@@ -122,9 +122,7 @@ fn a_core_that_knows_the_connection_accepts_no_entry_of_an_invalid_frame() {
         let to_host = frame["to"] != "a1";
         let (mut core, next) = if !to_host {
             let mut visitor = Core::new().unwrap();
-            visitor
-                .enter_with("sensor", 1, count_calls(&calls))
-                .unwrap();
+            visitor.open_with("sensor", 1, count_calls(&calls)).unwrap();
             let id = sent(&mut visitor)["from"].clone();
             frame["to"] = id.clone();
             let admitted = json!({ "index": 40961, "reply": 1 });

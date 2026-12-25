@@ -25,10 +25,10 @@ fn main() -> Result<(), Error> {
     // The host runs until its medium closes, when its only peer is gone.
     let host = thread::spawn(move || home.run());
 
-    let greeter = away.enter("greeter")?;
+    let greeter = away.open("greeter")?;
     let greeting = away.call(greeter, "hello", None)?;
     println!("{}", greeting.unwrap_or_default());
-    away.leave(greeter);
+    away.close(greeter);
     drop(away);
     host.join().expect("the host ended");
     Ok(())

@@ -7,6 +7,7 @@
 //! test starts exits on its own: a host runs until its ether closes, which
 //! happens once the test's ends are gone, or for twenty seconds at most.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -17,8 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use portals::{
-    Allow, Arrived, Code, Entering, Error, Ether, Exposing, LocalEther, Portal, ProgramEther,
-    StreamEther, Visitor, limits, unpack,
+    Allow, Arrived, Cbor, Code, Core, Error, Ether, Event, Exposing, LocalEther, Opening, Packager,
+    Portal, ProgramEther, StreamEther, Visitor, limits, pack, unpack, write_frame,
 };
 use serde_json::{Value, json};
 
@@ -116,6 +117,11 @@ fn greeter() -> Exposing {
         .action("hello", |_, _| Ok(Some(json!("hello"))))
 }
 
+/// The errors of `expose` and of `open` for an action name that is empty, and
+/// for one that starts with `@`.
+const EMPTY: &str = "failed: the name of an action is empty";
+const RESERVED: &str = "failed: the name of an action starts with @, which is reserved";
+
 /// Returns the path of the example `name`, which cargo builds into an
 /// `examples` folder. Where that folder is relative to the tests depends on
 /// cargo's version, so every folder above the tests is tried, nearest first.
@@ -139,7 +145,7 @@ fn a_visitor_enters_and_calls_and_no_value_and_null_are_told_apart_both_ways() {
             Ok(payload)
         });
     let (_host, [mut alice]) = hosted(echo, [ALICE]);
-    let echo = alice.enter("echo").unwrap();
+    let echo = alice.open("echo").unwrap();
     let full = json!({ "a": [1, -2.5, "three", true, null], "b": {} });
     for payload in [None, Some(Value::Null), Some(full)] {
         assert_eq!(
@@ -164,7 +170,7 @@ fn who_reaches_the_action_and_allow_if_is_asked_with_it_enter_first() {
         .allow(allow)
         .action("who", |_, visitor| Ok(Some(json!(visitor.who))));
     let (_host, [mut alice]) = hosted(whom, [ALICE]);
-    let greeter = alice.enter("greeter").unwrap();
+    let greeter = alice.open("greeter").unwrap();
     assert_eq!(
         alice.call_within(greeter, "who", None, LIMIT),
         Ok(Some(json!(ALICE)))
@@ -181,8 +187,8 @@ fn who_reaches_the_action_and_allow_if_is_asked_with_it_enter_first() {
 fn nobody_gets_in_where_nothing_says_who_does_and_a_name_nobody_exposes_is_gone() {
     let sensor = Exposing::new("sensor").action("read", |_, _| Ok(Some(json!(21))));
     let (_host, [mut alice]) = hosted(sensor, [ALICE]);
-    assert_eq!(alice.enter("sensor"), Err(Code::Denied.into()));
-    assert_eq!(alice.enter("nothing"), Err(Code::Gone.into()));
+    assert_eq!(alice.open("sensor"), Err(Code::Denied.into()));
+    assert_eq!(alice.open("nothing"), Err(Code::Gone.into()));
 }
 
 #[test]
@@ -196,7 +202,7 @@ fn an_action_not_exposed_is_unknown_an_error_brings_its_message_and_a_panic_answ
         })
         .action("panic", |_, _| panic!("no answer"));
     let (_host, [mut alice]) = hosted(greeter, [ALICE]);
-    let greeter = alice.enter("greeter").unwrap();
+    let greeter = alice.open("greeter").unwrap();
     let mut ask = |action| alice.call_within(greeter, action, None, LIMIT);
     assert_eq!(ask("nothing"), Err(Code::Unknown.into()));
     assert_eq!(ask("refuse").unwrap_err().to_string(), "denied: not today");
@@ -228,7 +234,7 @@ fn a_name_that_is_not_an_id_is_refused_saying_so_and_the_edges_of_the_rule_are_i
         );
         let exposed = host.expose(Exposing::new(name)).unwrap_err();
         assert_eq!(exposed.to_string(), why);
-        assert_eq!(alice.enter(name).unwrap_err().to_string(), why);
+        assert_eq!(alice.open(name).unwrap_err().to_string(), why);
     }
     assert_eq!(host.expose(Exposing::new("!")), Ok(()));
     assert_eq!(host.expose(Exposing::new("~".repeat(36))), Ok(()));
@@ -257,6 +263,11 @@ fn expose_says_the_one_cause_it_fails_for() {
             Exposing::new("a").action("a\0b", |_, _| Ok(None)),
             "failed: the name of an action contains a NUL",
         ),
+        (Exposing::new("a").action("", |_, _| Ok(None)), EMPTY),
+        (
+            Exposing::new("a").action("@secret", |_, _| Ok(None)),
+            RESERVED,
+        ),
     ];
     for (exposing, why) in texts {
         assert_eq!(host.expose(exposing).unwrap_err().to_string(), why);
@@ -275,13 +286,22 @@ fn expose_says_the_one_cause_it_fails_for() {
 }
 
 #[test]
-fn enter_says_every_place_is_taken_once_its_core_holds_all_the_connections_it_can() {
+fn open_rejects_an_action_name_that_is_empty_or_starts_with_an_at_sign() {
+    let (_host, [mut alice]) = hosted(greeter(), [ALICE]);
+    for (name, why) in [("", EMPTY), ("@secret", RESERVED)] {
+        let entering = Opening::new("greeter").action(name, |_| Ok(None));
+        assert_eq!(alice.open(entering).unwrap_err().to_string(), why);
+    }
+}
+
+#[test]
+fn open_says_every_place_is_taken_once_its_core_holds_all_the_connections_it_can() {
     let (_host, [mut alice]) = hosted(greeter(), [ALICE]);
     for _ in 0..limits().connections {
-        alice.enter("greeter").unwrap();
+        alice.open("greeter").unwrap();
     }
     assert_eq!(
-        alice.enter("greeter").unwrap_err().to_string(),
+        alice.open("greeter").unwrap_err().to_string(),
         "failed: limit reached: a core can hold at most 64 connections"
     );
 }
@@ -293,7 +313,7 @@ fn a_call_that_cannot_be_made_says_why_and_the_connection_still_stands() {
         let _ = opened.send(visitor.clone());
     });
     let (host, [mut alice]) = hosted(greeter, [ALICE]);
-    let visit = alice.enter("greeter").unwrap();
+    let visit = alice.open("greeter").unwrap();
     let nul = alice.call_within(visit, "a\0b", None, LIMIT).unwrap_err();
     assert_eq!(
         nul.to_string(),
@@ -316,17 +336,17 @@ fn a_call_that_cannot_be_made_says_why_and_the_connection_still_stands() {
         assert_eq!(
             large.to_string(),
             format!(
-                "failed: the payload and the action's name total {size} bytes, but a frame can hold at most 65535 bytes, including its ids and numbers"
+                "failed: the payload and the action's name total {size} bytes, but a frame can hold at most 65510 bytes, including its ids and numbers"
             )
         );
     }
     let connection = heard(&mut alice, &came).connection;
     let reserved = host.on(&mut alice, move |portal| {
-        portal.call_within(connection, "@describe", None, LIMIT)
+        portal.call_within(connection, "@enter", None, LIMIT)
     });
     assert_eq!(
         reserved.unwrap_err().to_string(),
-        "failed: a host cannot call a name that starts with @ on a visitor"
+        "failed: a host cannot call a name that starts with @ on a visitor, except @describe"
     );
     assert_eq!(
         alice.call_within(visit, "hello", None, LIMIT),
@@ -341,7 +361,7 @@ fn a_call_that_finds_no_room_while_the_host_confirms_nothing_says_so() {
         Ok(None)
     });
     let (_host, [mut alice]) = hosted(busy, [ALICE]);
-    let greeter = alice.enter("greeter").unwrap();
+    let greeter = alice.open("greeter").unwrap();
     let short = Duration::from_millis(50);
     // The host is inside `slow` for a second, and acknowledges nothing in the
     // meantime.
@@ -381,7 +401,7 @@ fn on_open_and_on_close_are_told_what_the_other_side_did_and_not_what_this_side_
     let (host, [mut alice, mut bob]) = hosted(watched, [ALICE, BOB]);
 
     // The host is notified when a visitor leaves.
-    let visit = alice.enter("greeter").unwrap();
+    let visit = alice.open("greeter").unwrap();
     let visitor = heard(&mut alice, &came);
     let expected = Visitor {
         name: "greeter".into(),
@@ -389,17 +409,17 @@ fn on_open_and_on_close_are_told_what_the_other_side_did_and_not_what_this_side_
         connection: visitor.connection,
     };
     assert_eq!(visitor, expected);
-    alice.leave(visit);
+    alice.close(visit);
     let (gone, why) = heard(&mut alice, &went);
     assert_eq!((gone, why.to_string()), (visitor, "gone: left".to_string()));
 
     // The host is not notified of a visitor that its own unexpose ended; the
     // visit's own on_close is called.
     let (ended, over) = mpsc::channel();
-    let entering = Entering::new("greeter").on_close(move |error| {
+    let entering = Opening::new("greeter").on_close(move |error| {
         let _ = ended.send(error.clone());
     });
-    bob.enter(entering).unwrap();
+    bob.open(entering).unwrap();
     heard(&mut bob, &came);
     host.on(&mut bob, |portal| portal.unexpose("greeter"));
     let closing = Error {
@@ -413,11 +433,11 @@ fn on_open_and_on_close_are_told_what_the_other_side_did_and_not_what_this_side_
     let again = host.on(&mut bob, |portal| portal.expose(greeter()));
     assert_eq!(again, Ok(()));
     let (ended, over) = mpsc::channel();
-    let entering = Entering::new("greeter").on_close(move |error| {
+    let entering = Opening::new("greeter").on_close(move |error| {
         let _ = ended.send(error.clone());
     });
-    let visit = bob.enter(entering).unwrap();
-    bob.leave(visit);
+    let visit = bob.open(entering).unwrap();
+    bob.close(visit);
     assert!(silent(&mut bob, &over));
 }
 
@@ -429,10 +449,7 @@ fn two_visitors_at_once_each_on_a_link_of_its_own() {
             Ok(Some(json!([visitor.who, visitor.connection])))
         });
     let (_host, [mut alice, mut bob]) = hosted(whom, [ALICE, BOB]);
-    let (at_alice, at_bob) = (
-        alice.enter("greeter").unwrap(),
-        bob.enter("greeter").unwrap(),
-    );
+    let (at_alice, at_bob) = (alice.open("greeter").unwrap(), bob.open("greeter").unwrap());
     let to_bob = bob
         .call_within(at_bob, "whom", None, LIMIT)
         .unwrap()
@@ -444,7 +461,7 @@ fn two_visitors_at_once_each_on_a_link_of_its_own() {
     assert_eq!((&to_alice[0], &to_bob[0]), (&json!(ALICE), &json!(BOB)));
     assert_ne!(to_alice[1], to_bob[1]);
     // Each is independent: with one gone, the other still gets replies.
-    alice.leave(at_alice);
+    alice.close(at_alice);
     assert_eq!(
         bob.call_within(at_bob, "whom", None, LIMIT),
         Ok(Some(to_bob))
@@ -458,10 +475,10 @@ fn the_host_calls_what_the_visitor_brought_and_gets_its_value() {
         let _ = opened.send(visitor.clone());
     });
     let (host, [mut alice]) = hosted(greeter, [ALICE]);
-    let entering = Entering::new("greeter").action("name", |asked| {
+    let entering = Opening::new("greeter").action("name", |asked| {
         Ok(Some(json!({ "name": "kitchen", "asked": asked })))
     });
-    alice.enter(entering).unwrap();
+    alice.open(entering).unwrap();
     let visitor = heard(&mut alice, &came);
     let connection = visitor.connection;
     let named = host.on(&mut alice, move |portal| {
@@ -478,13 +495,58 @@ fn the_host_calls_what_the_visitor_brought_and_gets_its_value() {
 }
 
 #[test]
+fn the_host_calls_describe_on_a_visitor_and_gets_what_it_provides_with_no_id() {
+    let (opened, came) = mpsc::channel();
+    let greeter = greeter().on_open(move |visitor| {
+        let _ = opened.send(visitor.clone());
+    });
+    let (host, [mut alice]) = hosted(greeter, [ALICE]);
+    let mut described = |entering: Opening| {
+        alice.open(entering).unwrap();
+        let connection = heard(&mut alice, &came).connection;
+        host.on(&mut alice, move |portal| {
+            portal.call_within(connection, "@describe", None, LIMIT)
+        })
+    };
+    let kitchen = Opening::new("greeter")
+        .description("a kitchen")
+        .action("name", |_| Ok(None))
+        .action("light", |_| Ok(None));
+    assert_eq!(
+        described(kitchen),
+        Ok(Some(json!({
+            "description": "a kitchen",
+            "actions": { "name": {}, "light": {} },
+        })))
+    );
+    // With a type, no actions are listed.
+    let thermostat = Opening::new("greeter")
+        .description("a thermostat")
+        .kind("space")
+        .action("get", |_| Ok(None));
+    assert_eq!(
+        described(thermostat),
+        Ok(Some(json!({
+            "description": "a thermostat",
+            "type": "space",
+            "actions": {},
+        })))
+    );
+    // With nothing set, the description is an empty string.
+    assert_eq!(
+        described(Opening::new("greeter")),
+        Ok(Some(json!({ "description": "", "actions": {} })))
+    );
+}
+
+#[test]
 fn a_call_past_its_timeout_is_timeout_its_late_answer_is_dropped_and_the_next_gets_its_own() {
     let greeter = greeter().action("slow", |_, _| {
         thread::sleep(Duration::from_millis(400));
         Ok(Some(json!("slow")))
     });
     let (_host, [mut alice]) = hosted(greeter, [ALICE]);
-    let greeter = alice.enter("greeter").unwrap();
+    let greeter = alice.open("greeter").unwrap();
     let timeout = Duration::from_millis(100);
     let asked = Instant::now();
     assert_eq!(
@@ -500,13 +562,13 @@ fn a_call_past_its_timeout_is_timeout_its_late_answer_is_dropped_and_the_next_ge
 }
 
 #[test]
-fn enter_gives_up_after_its_timeout_where_nobody_answers_and_leaves() {
+fn open_gives_up_after_its_timeout_where_nobody_answers_and_leaves() {
     let mut nobody = LocalEther::new();
     let mut alice = Portal::new(nobody.peer(ALICE));
     let timeout = Duration::from_millis(300);
     let began = Instant::now();
-    let entering = Entering::new("greeter").timeout(timeout);
-    assert_eq!(alice.enter(entering), Err(Code::Timeout.into()));
+    let entering = Opening::new("greeter").timeout(timeout);
+    assert_eq!(alice.open(entering), Err(Code::Timeout.into()));
     let took = began.elapsed();
     assert!((timeout..timeout + LIMIT / 5).contains(&took), "{took:?}");
     // The last frame it sent is the ended frame: [3, its id, "greeter", gone, "left"].
@@ -556,7 +618,7 @@ fn the_ether_ending_while_a_call_waits_is_gone_with_its_reason_and_run_returns_o
         host.run();
         let _ = ran.send(());
     });
-    let greeter = alice.enter("greeter").unwrap();
+    let greeter = alice.open("greeter").unwrap();
     let went = Error {
         code: Code::Gone,
         message: "the other end closed".into(),
@@ -569,6 +631,247 @@ fn the_ether_ending_while_a_call_waits_is_gone_with_its_reason_and_run_returns_o
         alice.call_within(greeter, "hello", None, LIMIT),
         Err(Code::Gone.into())
     );
+}
+
+#[test]
+fn every_connection_ends_with_gone_once_the_medium_closes_whatever_its_link_is() {
+    let mut medium = LocalEther::new();
+    let ends = [ALICE, BOB, 503].map(|who| Cut(Arc::new(Mutex::new(Some(medium.peer(who))))));
+    let end = Cut(Arc::new(Mutex::new(Some(medium))));
+    let (closed, went) = mpsc::channel();
+    let mut host = Portal::new(end.clone());
+    let watched = greeter().on_close(move |visitor, error| {
+        let _ = closed.send((visitor.who, error.to_string()));
+    });
+    host.expose(watched).unwrap();
+    let _host = Host::turned(host);
+    let (ended, over) = mpsc::channel();
+    let entering = Opening::new("greeter").on_close(move |error| {
+        let _ = ended.send(error.to_string());
+    });
+    let [mut alice, mut bob, mut cleo] = ends.each_ref().map(|end| Portal::new(end.clone()));
+    alice.open(entering).unwrap();
+    bob.open("greeter").unwrap();
+    cleo.open("greeter").unwrap();
+    // The medium of a visit closes, and its link ends at the host.
+    ends[0].0.lock().unwrap().take();
+    assert!(!alice.step(AWHILE));
+    assert_eq!(over.try_recv().as_deref(), Ok("gone: the medium closed"));
+    let left = (ALICE, "gone: the other end closed".to_string());
+    assert_eq!(went.recv_timeout(LIMIT), Ok(left));
+    // The host's medium closes, while a visitor is on each of two links.
+    end.0.lock().unwrap().take();
+    let mut told = [(); 2].map(|()| went.recv_timeout(LIMIT).unwrap());
+    told.sort();
+    let gone = |who| (who, "gone: the medium closed".to_string());
+    assert_eq!(told, [gone(BOB), gone(503)]);
+}
+
+/// The newest request to an ether that carries frames in requests and their
+/// responses, as over HTTP.
+#[derive(Default)]
+struct Request {
+    /// Each request has its own link.
+    link: u32,
+    /// Its frame, until the ether is polled.
+    frame: Option<Vec<u8>>,
+    /// Whether it waits for its response.
+    open: bool,
+    response: Option<Vec<u8>>,
+}
+
+/// An ether that drops every frame for which no request is open. It states that
+/// it can only respond if `only_responds` is set.
+struct Requests {
+    newest: Arc<Mutex<Request>>,
+    only_responds: bool,
+}
+
+impl Ether for Requests {
+    fn send(&mut self, link: u32, frame: &[u8]) {
+        let mut newest = self.newest.lock().unwrap();
+        if newest.open && newest.link == link {
+            newest.open = false;
+            newest.response = Some(frame.to_vec());
+        }
+    }
+
+    fn poll(&mut self, _wait: Duration) -> Arrived {
+        let mut newest = self.newest.lock().unwrap();
+        let link = newest.link;
+        match newest.frame.take() {
+            Some(frame) => Arrived::Frame {
+                link,
+                who: ALICE,
+                frame,
+            },
+            None => Arrived::Nothing,
+        }
+    }
+
+    fn only_responds(&self) -> bool {
+        self.only_responds
+    }
+}
+
+/// Returns the frame that `visitor` sends.
+fn frame_of(visitor: &mut Core) -> Vec<u8> {
+    visitor.flush();
+    visitor.sent().remove(0).1
+}
+
+#[test]
+fn a_reply_that_finds_no_open_request_is_in_the_response_to_the_next_frame_if_the_ether_only_responds()
+ {
+    for only_responds in [true, false] {
+        for next in ["the same entries again", "a new call", "no entry"] {
+            let newest: Arc<Mutex<Request>> = Arc::default();
+            let closing = newest.clone();
+            let sensor =
+                Exposing::new("sensor")
+                    .allow(Allow::Everyone)
+                    .action("read", move |_, _| {
+                        // The visitor stops waiting for the response while the
+                        // action runs.
+                        closing.lock().unwrap().open = false;
+                        Ok(Some(json!(21)))
+                    });
+            let ether = Requests {
+                newest: newest.clone(),
+                only_responds,
+            };
+            // The timer resends nothing.
+            let mut host = Portal::new(ether).resend_interval(Duration::MAX);
+            host.expose(sensor).unwrap();
+            let mut request = |frame: &[u8]| {
+                let link = newest.lock().unwrap().link + 1;
+                *newest.lock().unwrap() = Request {
+                    link,
+                    frame: Some(frame.to_vec()),
+                    open: true,
+                    response: None,
+                };
+                host.step(Duration::ZERO);
+                newest.lock().unwrap().response.take()
+            };
+            let mut visitor = Core::new().unwrap();
+            let visit = visitor.open("sensor", 1).unwrap();
+            let accepted = request(&frame_of(&mut visitor)).unwrap();
+            visitor.arrive(1, 0, &accepted, false);
+            let index = visitor.call(visit, "read", None).unwrap();
+            let mut frame = frame_of(&mut visitor);
+            assert_eq!(request(&frame), None);
+            if next == "a new call" {
+                visitor.call(visit, "read", None).unwrap();
+                frame = frame_of(&mut visitor);
+            } else if next == "no entry" {
+                let mut empty = Cbor.unpack(&frame).unwrap();
+                empty["queue"] = json!([]);
+                frame = Cbor.pack(&empty).unwrap();
+            }
+            // The first response is lost, and the same frame arrives again.
+            let responses = [request(&frame), request(&frame)];
+            if !only_responds {
+                assert_eq!(responses, [None, None], "{next}");
+                continue;
+            }
+            assert!(responses[0].is_some(), "{next}");
+            let response = responses[1].as_ref().expect(next);
+            let replied = Event::Reply {
+                connection: visit,
+                index,
+                answer: Ok(Some(pack(&json!(21)))),
+            };
+            assert_eq!(visitor.arrive(1, 0, response, false), [replied], "{next}");
+        }
+    }
+}
+
+/// An ether whose other side is written by the test, for frames that no core
+/// sends: `sensor`, which accepts its visitor, and whose reply to a call is
+/// followed, in the same frame, by an entry that cannot be read.
+struct Scripted {
+    /// The frames that arrive next.
+    replies: VecDeque<Value>,
+    /// Receives a copy of each frame that the visitor sends.
+    sent: Sender<Value>,
+}
+
+impl Ether for Scripted {
+    fn send(&mut self, _link: u32, frame: &[u8]) {
+        let frame = Cbor.unpack(frame).unwrap();
+        let _ = self.sent.send(frame.clone());
+        let Some(call) = frame["queue"].get(0) else {
+            return;
+        };
+        let (id, index) = (&frame["from"], &call["index"]);
+        let entries = match call["call"].as_str() {
+            Some("@enter") => json!([{ "index": 40961, "reply": index }]),
+            _ => json!([
+                { "index": 40962, "reply": index, "payload": 21 },
+                { "index": 40963, "call": "" },
+            ]),
+        };
+        let reply = json!({ "from": "sensor", "to": id, "sync": index, "queue": entries });
+        self.replies.push_back(reply);
+    }
+
+    fn poll(&mut self, wait: Duration) -> Arrived {
+        let Some(frame) = self.replies.pop_front() else {
+            thread::sleep(wait);
+            return Arrived::Nothing;
+        };
+        Arrived::Frame {
+            link: 1,
+            who: 0,
+            frame: Cbor.pack(&frame).unwrap(),
+        }
+    }
+}
+
+/// Returns a visitor's portal on a `Scripted` ether, and what receives a copy
+/// of each frame that it sends.
+fn scripted() -> (Portal<Scripted>, Receiver<Value>) {
+    let (sent, frames) = mpsc::channel();
+    let replies = VecDeque::new();
+    (Portal::new(Scripted { replies, sent }), frames)
+}
+
+#[test]
+fn a_call_returns_its_reply_even_if_the_same_frame_ends_the_connection() {
+    let (mut alice, _frames) = scripted();
+    let (ended, over) = mpsc::channel();
+    let entering = Opening::new("sensor").on_close(move |error| {
+        let _ = ended.send(error.clone());
+    });
+    let sensor = alice.open(entering).unwrap();
+    assert_eq!(
+        alice.call_within(sensor, "read", None, LIMIT),
+        Ok(Some(json!(21)))
+    );
+    // The connection has ended, and its end is reported as usual.
+    assert_eq!(over.try_iter().collect::<Vec<_>>(), [Code::Failed.into()]);
+    assert_eq!(
+        alice.call_within(sensor, "read", None, LIMIT),
+        Err(Code::Gone.into())
+    );
+}
+
+#[test]
+fn a_call_with_an_empty_name_is_failed_and_nothing_is_sent() {
+    let (mut alice, frames) = scripted();
+    let sensor = alice.open("sensor").unwrap();
+    // The frame with `@enter`, and the one that acknowledges its reply.
+    assert_eq!(frames.try_iter().count(), 2);
+    assert_eq!(
+        alice
+            .call_within(sensor, "", None, LIMIT)
+            .unwrap_err()
+            .to_string(),
+        "failed: the name of the action is empty"
+    );
+    alice.step(TURN);
+    assert_eq!(frames.try_iter().count(), 0);
 }
 
 /// One end of a medium in memory that loses the first frame it is given to
@@ -605,13 +908,120 @@ fn a_frame_lost_on_the_way_is_said_again_by_the_clock() {
         end: peer,
         lost: false,
     });
-    let greeter = alice
-        .enter(Entering::new("greeter").timeout(LIMIT))
-        .unwrap();
+    let greeter = alice.open(Opening::new("greeter").timeout(LIMIT)).unwrap();
     assert_eq!(
         alice.call_within(greeter, "hello", None, LIMIT),
         Ok(Some(json!("hello")))
     );
+}
+
+#[test]
+fn a_portal_resends_at_its_resend_interval_and_not_before() {
+    // An iteration that waits much longer than the interval ends at the next
+    // tick.
+    for (interval, times, wait) in [(50, 3, LIMIT), (1_500, 1, TURN)] {
+        let interval = Duration::from_millis(interval);
+        let mut medium = LocalEther::new();
+        let mut end = medium.peer(ALICE);
+        let began = Instant::now();
+        let mut host = Portal::new(medium).resend_interval(interval);
+        host.expose(greeter()).unwrap();
+        let mut visitor = Core::new().unwrap();
+        visitor.open("greeter", 1).unwrap();
+        end.send(1, &frame_of(&mut visitor));
+        host.step(Duration::ZERO);
+        // The host's reply to `@enter` is lost: nothing acknowledges it.
+        let mut resent = || matches!(end.poll(Duration::ZERO), Arrived::Frame { .. });
+        assert!(resent());
+        for time in 1..=times {
+            while !resent() {
+                assert!(began.elapsed() < LIMIT, "the host resends nothing");
+                host.step(wait);
+            }
+            let (due, took) = (interval * time, began.elapsed());
+            let late = Duration::from_millis(900);
+            assert!((due..due + late).contains(&took), "{interval:?}, {took:?}");
+        }
+    }
+}
+
+/// What the ether [`Renewed`] does next, and how many frames were passed to its `send`.
+#[derive(Default)]
+struct Renewal {
+    /// Loses the next frame.
+    loses: bool,
+    /// Requests a resend on this link, once no frame is to be lost.
+    requests: Option<u32>,
+    sent: usize,
+}
+
+/// One end of a medium in memory, as an ether on which a new session begins
+/// after a frame was lost.
+struct Renewed {
+    end: LocalEther,
+    next: Arc<Mutex<Renewal>>,
+}
+
+impl Ether for Renewed {
+    fn send(&mut self, link: u32, frame: &[u8]) {
+        let mut next = self.next.lock().unwrap();
+        next.sent += 1;
+        if !std::mem::take(&mut next.loses) {
+            self.end.send(link, frame);
+        }
+    }
+
+    fn poll(&mut self, wait: Duration) -> Arrived {
+        let mut next = self.next.lock().unwrap();
+        if !next.loses
+            && let Some(link) = next.requests.take()
+        {
+            return Arrived::Resend { link };
+        }
+        self.end.poll(wait)
+    }
+}
+
+#[test]
+fn a_portal_resends_immediately_when_its_ether_requests_it_and_only_on_that_link() {
+    // The visit is on link 1, and no connection is on link 2.
+    for link in [1, 2] {
+        let mut medium = LocalEther::new();
+        let end = medium.peer(ALICE);
+        let mut host = Portal::new(medium);
+        host.expose(greeter()).unwrap();
+        let _host = Host::turned(host);
+        let next: Arc<Mutex<Renewal>> = Arc::default();
+        let ether = Renewed {
+            end,
+            next: next.clone(),
+        };
+        // The timer resends nothing.
+        let mut alice = Portal::new(ether).resend_interval(Duration::MAX);
+        let greeter = alice.open("greeter").unwrap();
+        // The frame with the call is lost, and then the ether requests a resend.
+        next.lock().unwrap().loses = true;
+        next.lock().unwrap().requests = Some(link);
+        let greeting = alice.call_within(greeter, "hello", None, 4 * AWHILE);
+        assert_eq!(next.lock().unwrap().requests, None);
+        if link == 2 {
+            assert_eq!(greeting, Err(Code::Timeout.into()));
+            continue;
+        }
+        assert_eq!(greeting, Ok(Some(json!("hello"))));
+        // Everything is acknowledged, so another request sends nothing.
+        let sent = next.lock().unwrap().sent;
+        next.lock().unwrap().requests = Some(link);
+        alice.step(Duration::ZERO);
+        let next = next.lock().unwrap();
+        assert_eq!((next.requests, next.sent), (None, sent));
+    }
+}
+
+#[test]
+#[should_panic(expected = "the resend interval must be above zero")]
+fn a_resend_interval_of_zero_panics() {
+    let _ = Portal::new(LocalEther::new()).resend_interval(Duration::ZERO);
 }
 
 #[test]
@@ -627,12 +1037,12 @@ fn two_portals_over_two_joined_sockets_on_two_threads_and_the_host_ends_once_the
         let _ = ran.send(());
     });
     let mut alice = Portal::new(StreamEther::try_from(far).unwrap());
-    let greeter = alice.enter("greeter").unwrap();
+    let greeter = alice.open("greeter").unwrap();
     assert_eq!(
         alice.call_within(greeter, "who", None, LIMIT),
         Ok(Some(json!(ALICE)))
     );
-    alice.leave(greeter);
+    alice.close(greeter);
     // The visitor's socket is shut down with its portal: the host's stream
     // closes, and its loop ends.
     drop(alice);
@@ -640,15 +1050,43 @@ fn two_portals_over_two_joined_sockets_on_two_threads_and_the_host_ends_once_the
 }
 
 #[test]
+fn a_host_whose_visitor_never_reads_stops_reading_and_continues_once_the_stream_closes() {
+    let (near, mut far) = UnixStream::pair().unwrap();
+    let mut host = Portal::new(StreamEther::try_from(near).unwrap());
+    let (ran, returned) = mpsc::channel();
+    thread::spawn(move || {
+        host.run();
+        let _ = ran.send(());
+    });
+    // [0, "a1", "greeter", 5, []]: a frame of a connection that the host does
+    // not know. The host responds to each one with the ended frame, until the
+    // socket is full and its `send` blocks.
+    let unknown = b"\x85\x00\x62a1\x67greeter\x05\x80";
+    far.set_write_timeout(Some(LIMIT)).unwrap();
+    for _ in 0..20_000 {
+        write_frame(&mut far, unknown).unwrap();
+    }
+    // During that `send`, 256 frames wait and 16 MB are dropped. Then the host
+    // does not read, and the writes of the other side block.
+    far.set_write_timeout(Some(AWHILE)).unwrap();
+    let writes = (0..1_000).take_while(|_| write_frame(&mut far, &[0xff; 65_535]).is_ok());
+    let written = writes.count();
+    assert!(written < 1_000, "the host read all {written} frames");
+    assert!(returned.recv_timeout(AWHILE).is_err());
+    drop(far);
+    assert_eq!(returned.recv_timeout(LIMIT), Ok(()));
+}
+
+#[test]
 fn the_example_expose_over_a_program_is_entered_and_called_and_gone_once_the_portal_is_dropped() {
     let program = ProgramEther::start(Command::new(example("expose"))).unwrap();
     let mut portal = Portal::new(program);
-    let greeter = portal.enter("greeter").unwrap();
+    let greeter = portal.open("greeter").unwrap();
     assert_eq!(
         portal.call_within(greeter, "hello", None, LIMIT),
         Ok(Some(json!("hello")))
     );
-    portal.leave(greeter);
+    portal.close(greeter);
     // Its standard input closes with the portal, and it exits when its input
     // closes: the drop reaps it well before it would be killed.
     let dropped = Instant::now();
@@ -660,9 +1098,20 @@ fn the_example_expose_over_a_program_is_entered_and_called_and_gone_once_the_por
 fn the_readme_shows_each_example_as_it_is() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
     let readme = fs::read_to_string(folder.join("../README.md")).unwrap();
-    for name in ["expose", "enter", "local"] {
+    for name in ["expose", "open", "local"] {
         let file = folder.join("examples").join(format!("{name}.rs"));
         let example = fs::read_to_string(file).unwrap();
         assert!(readme.contains(&example), "{name}.rs");
+    }
+}
+
+#[test]
+fn the_commands_in_the_readme_start_examples_that_exist() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = fs::read_to_string(folder.join("../README.md")).unwrap();
+    for command in readme.split("target/debug/examples/").skip(1) {
+        let name = command.split_whitespace().next().unwrap();
+        let example = folder.join("examples").join(format!("{name}.rs"));
+        assert!(example.is_file(), "{name}.rs");
     }
 }

@@ -5,9 +5,9 @@
 //!
 //! The build compiles the core from `portals-c/core/src` and the JSON packager
 //! from `portals-c/packager-json/src`, in a git submodule in this crate's
-//! folder, with the limits that the crate sets: 32 names, 64 connections, and
-//! frames and queues of 65,535 bytes. An application that uses the crate
-//! cannot change them.
+//! folder, with the limits that the crate sets: 32 names, 64 connections,
+//! frames of 65,510 bytes and queues of 65,535 bytes. An application that uses
+//! the crate cannot change them.
 //! `src/shim.c` creates one core on the heap with its table of members,
 //! defines C functions that wrap it, and documents each one. This crate only
 //! declares them for Rust: the `portals` crate is the safe wrapper around
@@ -105,11 +105,14 @@ unsafe extern "C" {
         who: u32,
         frame: *const u8,
         length: usize,
+        only_responds: bool,
     );
     pub fn portals_sys_link_ended(core: *mut Core, link: u32, why: *const c_char);
+    pub fn portals_sys_medium_closed(core: *mut Core, why: *const c_char);
     pub fn portals_sys_flush(core: *mut Core);
     pub fn portals_sys_tick(core: *mut Core);
-    pub fn portals_sys_enter(core: *mut Core, name: *const c_char, link: u32) -> u32;
+    pub fn portals_sys_resend(core: *mut Core, link: u32);
+    pub fn portals_sys_open(core: *mut Core, name: *const c_char, link: u32) -> u32;
     pub fn portals_sys_call(
         core: *mut Core,
         connection: u32,
@@ -125,7 +128,7 @@ unsafe extern "C" {
         answer: *const u8,
         length: usize,
     ) -> bool;
-    pub fn portals_sys_leave(core: *mut Core, connection: u32);
+    pub fn portals_sys_close(core: *mut Core, connection: u32);
     pub fn portals_sys_json_to_frame(
         text: *const u8,
         text_length: usize,

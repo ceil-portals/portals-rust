@@ -6,9 +6,9 @@
 //! name, and the other enters that name and calls them.
 //!
 //! The host exposes actions with [`Portal::expose`]; a visitor enters the
-//! name with [`Portal::enter`] and calls the actions with [`Portal::call`].
+//! name with [`Portal::open`] and calls the actions with [`Portal::call`].
 //! Each call returns a value or an [`Error`]. A visitor can also provide its
-//! own actions for the host to call back ([`Entering::action`]). This crate
+//! own actions for the host to call back ([`Opening::action`]). This crate
 //! speaks version 1 of the portals frames.
 //!
 //! A [`Portal`] is a core on an ether. The ether carries the frames over a
@@ -42,14 +42,14 @@
 //! its bytes and back. [`write_frame`] and [`read_frame`] carry frames over a
 //! pipe.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{NonNull, null};
 
 use portals_sys as sys;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 mod ether;
 mod frame;
@@ -60,7 +60,7 @@ mod value;
 pub use ether::{Arrived, Ether, LocalEther, ProgramEther, StreamEther};
 pub use frame::{read_frame, write_frame};
 pub use packager::{Cbor, Json, Packager, pack_frame, unpack_frame};
-pub use portal::{Entering, Exposing, Portal, Visitor};
+pub use portal::{Exposing, Opening, Portal, Visitor};
 pub use value::{pack, unpack};
 
 /// The outcome of a call, or the reason a connection ended.
@@ -182,11 +182,12 @@ pub struct Exposed<'a> {
     /// A human-readable description. `@describe` reports it, or an empty
     /// string if there is none.
     pub description: Option<&'a str>,
-    /// Its type, such as `env`. If it is set, `@describe` reports the type
+    /// Its type, such as `space`. If it is set, `@describe` reports the type
     /// and lists no actions.
     pub kind: Option<&'a str>,
-    /// The names of its actions. `@describe` lists them if there is no type,
-    /// and the core replies [`Code::Unknown`] to a call to any other name.
+    /// The names of its actions, none of which can be empty or start with `@`.
+    /// `@describe` lists them if there is no type, and the core replies
+    /// [`Code::Unknown`] to a call to any other name.
     pub actions: &'a [&'a str],
     /// Who may call them.
     pub allow: Allow,
@@ -202,10 +203,11 @@ pub struct Call<'a> {
     /// host called.
     pub action: &'a str,
     /// The sender's identity, as reported by the ether, or 0 if the ether
-    /// identifies nobody. It is always 0 in a call from the host into a visit.
+    /// identifies nobody. In a call from the host into a visit, it is the
+    /// host's.
     pub who: u32,
     /// The connection the call came on: the visitor's, as [`Event::Open`]
-    /// reported it, or the visit's, as [`Core::enter_with`] returned it.
+    /// reported it, or the visit's, as [`Core::open_with`] returned it.
     pub connection: u32,
     /// The packed payload, or empty if there is none.
     pub payload: &'a [u8],
@@ -215,15 +217,16 @@ pub struct Call<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A visitor entered a name this side exposes, or the host of a name this
-    /// side entered accepted it. `who` is the sender's identity, as reported
-    /// by the ether, and 0 on a visit.
+    /// side entered accepted it. `who` is the identity of that visitor or of
+    /// that host, as reported by the ether, or 0 if the ether identifies nobody.
     Open {
         connection: u32,
         name: String,
         who: u32,
     },
-    /// A connection ended and this side did not end it, or this side's
-    /// attempt to enter was rejected.
+    /// A connection ended and the application did not end it, or this side's
+    /// attempt to enter was rejected. `who` is as in [`Event::Open`], and also 0
+    /// for a visit that ended before its host replied to `@enter`.
     Close {
         connection: u32,
         name: String,
@@ -232,7 +235,8 @@ pub enum Event {
     },
     /// A call made by this side ended, with a packed value (`None` for no
     /// value) or with an error. `index` is the index that [`Core::call`]
-    /// returned.
+    /// returned. Each call is reported once at most: a reply to anything else
+    /// is ignored.
     Reply {
         connection: u32,
         index: u32,
@@ -272,6 +276,32 @@ pub fn limits() -> Limits {
 /// visit.
 type Act = Box<dyn FnMut(Call<'_>) -> Result<Vec<u8>, Error> + Send>;
 
+/// How many replies are kept for one visit while its queue has no space for
+/// them.
+const KEPT: usize = 256;
+
+/// What the library keeps for a connection until it ends: for a visit of this
+/// side from the start, and for a visitor's connection once it opens.
+struct Connection {
+    /// The name that the visitor entered.
+    name: String,
+    /// The closure that handles the host's calls into a visit, or `None` for a
+    /// visitor's connection.
+    act: Option<Act>,
+    /// The indexes of the calls of this side that have no reply yet, smallest
+    /// first.
+    calls: Vec<u32>,
+}
+
+/// A call from the host into a visit, copied out of its frame.
+struct Received {
+    connection: u32,
+    index: u32,
+    who: u32,
+    action: String,
+    payload: Vec<u8>,
+}
+
 /// What the core passes back while it is busy, kept until its caller
 /// collects it.
 #[derive(Default)]
@@ -283,12 +313,15 @@ struct Hooks {
     /// For each exposed name, who may call its actions and the closure that
     /// handles them, keyed by the name.
     exposed: HashMap<String, (Allow, Act)>,
-    /// The closure that handles the calls into each visit of this side, keyed
-    /// by the connection.
-    visits: HashMap<u32, Act>,
+    /// The visits of this side, and the open connections of visitors, keyed by
+    /// their number.
+    connections: BTreeMap<u32, Connection>,
+    /// The calls into visits in the frame that the core is reading. Their
+    /// actions run once it has read the frame.
+    received: Vec<Received>,
     /// Every reply to a call into a visit that the core has not accepted yet:
     /// the connection, the call's index, and the code and the reply bytes as
-    /// `answer` returns them.
+    /// `answer` returns them. [`KEPT`] for each visit at most.
     kept: Vec<(u32, u32, Code, Vec<u8>)>,
 }
 
@@ -320,6 +353,38 @@ fn answer(act: Option<&mut Act>, call: Call<'_>) -> (Code, Vec<u8>) {
             },
         ),
     }
+}
+
+/// Returns why `name` is not allowed as the name of an action, or `None` if
+/// it is allowed. The name in a call is never empty, and the names that start with `@`
+/// are reserved.
+fn forbidden(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("the name of an action is empty")
+    } else if name.starts_with('@') {
+        Some("the name of an action starts with @, which is reserved")
+    } else {
+        None
+    }
+}
+
+/// Returns the packed reply of a visit to `@describe`: what the visitor
+/// provides, written as the core writes a host's reply, with no id. The
+/// description is an empty string if there is none, `type` is omitted if there
+/// is none, and `actions` holds an empty map for each action, or none if there
+/// is a type.
+fn described<'a>(
+    description: Option<&str>,
+    kind: Option<&str>,
+    actions: impl IntoIterator<Item = &'a str>,
+) -> Vec<u8> {
+    let listed = actions.into_iter().map(|action| (action, json!({})));
+    let mut described = json!({ "description": description.unwrap_or_default(), "actions": {} });
+    match kind {
+        Some(kind) => described["type"] = json!(kind),
+        None => described["actions"] = listed.collect(),
+    }
+    pack(&described)
 }
 
 /// Returns the bytes that C passes as a pointer and a length, or no bytes if
@@ -458,10 +523,8 @@ unsafe extern "C" fn act(
     code as u32
 }
 
-/// Handles an event: copies it out of the frame and keeps it.
-///
-/// A call from the host into a visit is handled by the visit's closure, and
-/// the reply is kept until the core accepts it.
+/// Handles an event, or a call from the host into a visit: copies it out of the
+/// frame and keeps it.
 ///
 /// # Safety
 /// Only the core may call it, with the hooks the core was created with.
@@ -489,47 +552,60 @@ unsafe extern "C" fn told(
             bytes(body, body_length),
         )
     };
-    if kind == 1 {
-        let call = Call {
-            name: &name,
-            action: &action,
-            who,
-            connection,
-            payload: said,
-        };
-        let (code, written) = answer(hooks.visits.get_mut(&connection), call);
-        hooks.kept.push((connection, index, code, written));
-        return;
-    }
     let error = || Error {
         code: Code::of(code),
         message: String::from_utf8_lossy(said).into_owned(),
     };
     hooks.events.push(match kind {
-        2 if code == 0 => Event::Reply {
-            connection,
-            index,
-            answer: Ok((!body.is_null()).then(|| said.to_vec())),
-        },
-        2 => Event::Reply {
-            connection,
-            index,
-            answer: Err(error()),
-        },
-        3 => Event::Open {
-            connection,
-            name,
-            who,
-        },
-        _ => {
-            hooks.visits.remove(&connection);
-            Event::Close {
+        1 => {
+            hooks.received.push(Received {
+                connection,
+                index,
+                who,
+                action: action.into_owned(),
+                payload: said.to_vec(),
+            });
+            return;
+        }
+        2 => {
+            // The core reports every reply. One that refers to no pending call
+            // must be ignored (rule 17 of the paradigm).
+            let Some(Connection { calls, .. }) = hooks.connections.get_mut(&connection) else {
+                return;
+            };
+            let Ok(at) = calls.binary_search(&index) else {
+                return;
+            };
+            calls.remove(at);
+            Event::Reply {
+                connection,
+                index,
+                answer: match code {
+                    0 => Ok((!body.is_null()).then(|| said.to_vec())),
+                    _ => Err(error()),
+                },
+            }
+        }
+        3 => {
+            let visitor = || Connection {
+                name: name.clone(),
+                act: None,
+                calls: Vec::new(),
+            };
+            let known = hooks.connections.entry(connection);
+            known.or_insert_with(visitor);
+            Event::Open {
                 connection,
                 name,
                 who,
-                error: error(),
             }
         }
+        _ => Event::Close {
+            connection,
+            name,
+            who,
+            error: error(),
+        },
     });
 }
 
@@ -578,13 +654,17 @@ impl Core {
     /// itself.
     ///
     /// Returns false if the name is not an id, it is already exposed, no slot
-    /// is free, or a string contains a NUL.
+    /// is free, a string contains a NUL, or the name of an action is empty or
+    /// starts with `@`.
     pub fn expose(
         &mut self,
         name: &str,
         exposed: Exposed<'_>,
         act: impl FnMut(Call<'_>) -> Result<Vec<u8>, Error> + Send + 'static,
     ) -> bool {
+        if exposed.actions.iter().any(|name| forbidden(name).is_some()) {
+            return false;
+        }
         let texts = (
             CString::new(name),
             exposed.description.map(CString::new).transpose(),
@@ -628,25 +708,42 @@ impl Core {
             // SAFETY: the name is read before the call returns.
             unsafe { sys::portals_sys_unexpose(self.raw.as_ptr(), id.as_ptr()) };
         }
-        self.hooks().exposed.remove(name);
+        let hooks = self.hooks();
+        hooks.exposed.remove(name);
+        // The connections of its visitors have ended.
+        let connections = &mut hooks.connections;
+        connections.retain(|_, known| known.act.is_some() || known.name != name);
     }
 
     /// Processes a whole frame that arrived on `link` from `who`, the sender's
     /// identity as reported by the ether (0 if it identifies nobody).
     ///
+    /// `who` must be the same for every frame of one sender. Each side of a
+    /// connection remembers one sender, a host the one that entered and a
+    /// visitor the one that accepted it, and drops every later frame of the
+    /// connection that comes from another one.
+    ///
     /// The frame is bytes, as [`Cbor`] packs it: [`unpack_frame`] unpacks
     /// data that a link carries in another form.
     ///
+    /// `only_responds` is true if this side can send on `link` only in the
+    /// response to a frame that arrives, as a server over HTTP, and false for
+    /// any other link: see [`Ether::only_responds`].
+    ///
     /// Returns the resulting events: every visitor whose connection opened or
     /// ended, every visit of this side that was accepted or ended, and every
-    /// reply to a call made by this side.
-    pub fn arrive(&mut self, link: u32, who: u32, frame: &[u8]) -> Vec<Event> {
+    /// reply to a call made by this side. The calls from a host into a visit
+    /// are handled before it returns.
+    pub fn arrive(&mut self, link: u32, who: u32, frame: &[u8], only_responds: bool) -> Vec<Event> {
+        let (raw, at, length) = (self.raw.as_ptr(), frame.as_ptr(), frame.len());
         // SAFETY: the frame stays valid until the call returns.
-        unsafe {
-            sys::portals_sys_arrive(self.raw.as_ptr(), link, who, frame.as_ptr(), frame.len())
-        };
+        unsafe { sys::portals_sys_arrive(raw, link, who, at, length, only_responds) };
         self.say_kept();
-        std::mem::take(&mut self.hooks().events)
+        let mut received = std::mem::take(&mut self.hooks().received);
+        received.drain(..).for_each(|call| self.run(call));
+        // The list keeps its memory for the next frame.
+        self.hooks().received = received;
+        self.reported()
     }
 
     /// Handles a link that has ended.
@@ -660,7 +757,29 @@ impl Core {
         let why = CString::new(why).unwrap_or_default();
         // SAFETY: the core reads the message before it returns.
         unsafe { sys::portals_sys_link_ended(self.raw.as_ptr(), link, why.as_ptr()) };
-        std::mem::take(&mut self.hooks().events)
+        self.reported()
+    }
+
+    /// Handles a medium that has closed: every connection ends as in
+    /// [`Core::link_ended`], whatever its link is.
+    fn medium_closed(&mut self, why: &str) -> Vec<Event> {
+        let why = CString::new(why).unwrap_or_default();
+        // SAFETY: the core reads the message before it returns.
+        unsafe { sys::portals_sys_medium_closed(self.raw.as_ptr(), why.as_ptr()) };
+        self.reported()
+    }
+
+    /// Returns the events that were reported, and forgets the connections that
+    /// have ended.
+    fn reported(&mut self) -> Vec<Event> {
+        let hooks = self.hooks();
+        let events = std::mem::take(&mut hooks.events);
+        for event in &events {
+            if let Event::Close { connection, .. } = event {
+                hooks.connections.remove(connection);
+            }
+        }
+        events
     }
 
     /// Builds one frame for each connection that has something to send, for
@@ -673,43 +792,67 @@ impl Core {
 
     /// Advances the core's only clock.
     ///
-    /// Call it about once a second. Entries that the other side has not
-    /// acknowledged are resent at the next flush, and a visitor not heard from
-    /// for eight ticks is quiet: it gives up its slot to a new visitor when no
-    /// slot is free.
+    /// Call it about once a second, and always with a period well above the
+    /// round-trip time. Entries that the other side has not acknowledged are
+    /// resent at the next flush, and a visitor not heard from for eight ticks is
+    /// quiet: it gives up its slot to a new visitor when no slot is free.
     pub fn tick(&mut self) {
         // SAFETY: this `Core` owns the core.
         unsafe { sys::portals_sys_tick(self.raw.as_ptr()) };
         self.say_kept();
     }
 
+    /// Resends, at the next flush, the entries that the other side of each
+    /// connection on `link` has not acknowledged.
+    ///
+    /// Call it when frames on the link may have been lost, for example because
+    /// a new session has begun on an encrypted link. Otherwise, they are resent
+    /// after the next [`Core::tick`]. Nothing is sent for a connection whose
+    /// entries are all acknowledged.
+    pub fn resend(&mut self, link: u32) {
+        // SAFETY: this `Core` owns the core.
+        unsafe { sys::portals_sys_resend(self.raw.as_ptr(), link) };
+    }
+
     /// Enters what another core exposes under `name`, over `link`, and
     /// returns the connection.
     ///
     /// [`Event::Open`] or [`Event::Close`] follows. Calls made before the
-    /// connection opens wait behind the `@enter` call. A call from the host
-    /// into this visit gets the reply [`Code::Unknown`].
+    /// connection opens wait behind the `@enter` call. This side provides no
+    /// actions: it replies to `@describe` from the host with
+    /// `{ "description": "", "actions": {} }`, and to any other call from the
+    /// host with [`Code::Unknown`].
     ///
     /// Returns `None` if the name is not an id, or no slot is free.
-    pub fn enter(&mut self, name: &str, link: u32) -> Option<u32> {
-        self.enter_with(name, link, |_| Err(Code::Unknown.into()))
+    pub fn open(&mut self, name: &str, link: u32) -> Option<u32> {
+        let provided = described(None, None, []);
+        self.open_with(name, link, move |call| match call.action {
+            "@describe" => Ok(provided.clone()),
+            _ => Err(Code::Unknown.into()),
+        })
     }
 
-    /// Enters like [`Core::enter`], and provides actions for the host to call
+    /// Enters like [`Core::open`], and provides actions for the host to call
     /// back.
     ///
     /// `act` handles each call that the host makes into this visit, like the
-    /// `act` of [`Core::expose`]. It receives the name entered, the action,
-    /// `who` 0, the connection and the payload, and runs while the core is
-    /// busy.
+    /// `act` of [`Core::expose`]. It receives the name entered, the action, the
+    /// host's identity as `who`, the connection and the payload, and runs
+    /// inside [`Core::arrive`]. It receives `@describe` like any other call, and
+    /// must reply with what this side provides, as a host's reply describes
+    /// what it exposes but with no `id`, such as
+    /// `{ "description": "a lamp", "actions": { "toggle": {} } }`. The core
+    /// replies to every other name that starts with `@` itself.
     ///
     /// The visitor accepts a call from the host as soon as it arrives, even
     /// while its own calls are waiting to be acknowledged, and then the reply
     /// may not fit in the queue. The reply is kept, and offered to the core
     /// again after every frame that arrives and at every flush and tick, until
-    /// the core accepts it or the connection ends: it is never dropped, and
-    /// never sent twice.
-    pub fn enter_with(
+    /// the core accepts it or the connection ends: it is never dropped, and the
+    /// host gets it once. At most 256 replies of a visit are kept. If one more
+    /// has to be kept, the visit ends with [`Code::Gone`] on both sides, and
+    /// [`Event::Close`] reports it.
+    pub fn open_with(
         &mut self,
         name: &str,
         link: u32,
@@ -717,42 +860,118 @@ impl Core {
     ) -> Option<u32> {
         let id = CString::new(name).ok()?;
         // SAFETY: the shim copies the name before it returns.
-        let connection = unsafe { sys::portals_sys_enter(self.raw.as_ptr(), id.as_ptr(), link) };
+        let connection = unsafe { sys::portals_sys_open(self.raw.as_ptr(), id.as_ptr(), link) };
         if connection == 0 {
             return None;
         }
-        self.hooks().visits.insert(connection, Box::new(act));
+        let visit = Connection {
+            name: name.to_string(),
+            act: Some(Box::new(act)),
+            calls: Vec::new(),
+        };
+        self.hooks().connections.insert(connection, visit);
         Some(connection)
     }
 
-    /// Sends every kept reply that the core accepts now, and drops those whose
-    /// connection has ended.
+    /// Runs the action for a call into a visit, and replies. A reply that finds
+    /// no space in the queue is kept, behind the ones kept before it.
+    fn run(&mut self, received: Received) {
+        let Received {
+            connection,
+            index,
+            who,
+            action,
+            payload,
+        } = received;
+        let hooks = self.hooks();
+        // A visit that ended for its kept replies runs no more actions.
+        let Some(Connection { name, act, .. }) = hooks.connections.get_mut(&connection) else {
+            return;
+        };
+        let call = Call {
+            name,
+            action: &action,
+            who,
+            connection,
+            payload: &payload,
+        };
+        let (code, written) = answer(act.as_mut(), call);
+        let kept = hooks.kept.iter().filter(|kept| kept.0 == connection);
+        match kept.count() {
+            0 if self.say(connection, index, code, &written) => {}
+            KEPT => self.end_visit(connection, who),
+            _ => self.hooks().kept.push((connection, index, code, written)),
+        }
+    }
+
+    /// Replies to a call into a visit. Returns true if the core accepted the
+    /// reply, or the visit has ended.
+    fn say(&mut self, connection: u32, index: u32, code: Code, written: &[u8]) -> bool {
+        let (raw, code) = (self.raw.as_ptr(), code as u32);
+        let (at, length) = (written.as_ptr(), written.len());
+        // SAFETY: the reply stays valid until the call returns.
+        unsafe { sys::portals_sys_reply(raw, connection, index, code, at, length) }
+    }
+
+    /// Sends the kept replies that the core accepts now, and drops those whose
+    /// connection has ended. The replies of a visit are sent in the order of
+    /// their actions, so none is offered after one that finds no space.
     fn say_kept(&mut self) {
-        let raw = self.raw.as_ptr();
+        let mut full = Vec::new();
         let mut kept = std::mem::take(&mut self.hooks().kept);
-        kept.retain(|(connection, index, code, answer)| {
-            // SAFETY: the reply stays valid until the call returns.
-            !unsafe {
-                sys::portals_sys_reply(
-                    raw,
-                    *connection,
-                    *index,
-                    *code as u32,
-                    answer.as_ptr(),
-                    answer.len(),
-                )
+        kept.retain(|(connection, index, code, written)| {
+            if full.contains(connection) {
+                return true;
             }
+            let sent = self.say(*connection, *index, *code, written);
+            if !sent {
+                full.push(*connection);
+            }
+            !sent
         });
         // A reply reports no event, so nothing was kept in the meantime.
         self.hooks().kept = kept;
     }
 
+    /// Ends a visit for which no more replies can be kept, with [`Code::Gone`]
+    /// and a message that states the reason. `who` is the host's identity.
+    fn end_visit(&mut self, connection: u32, who: u32) {
+        let hooks = self.hooks();
+        let name = hooks.connections[&connection].name.clone();
+        let message = format!("more than {KEPT} replies wait for space in the queue");
+        self.close(connection);
+        let hooks = self.hooks();
+        // The core has just sent the ended frame, [3, from, to, gone, "left"].
+        if let Some((_, frame)) = hooks.sent.last_mut()
+            && let Some(Value::Array(mut ended)) = unpack(frame)
+        {
+            ended.truncate(4);
+            ended.push(json!(message));
+            *frame = pack(&Value::Array(ended));
+        }
+        let code = Code::Gone;
+        hooks.events.push(Event::Close {
+            connection,
+            name,
+            who,
+            error: Error { code, message },
+        });
+        self.say_kept();
+    }
+
     /// Calls `action` on a connection, with a packed payload, and returns the
     /// call's index, which its [`Event::Reply`] carries.
     ///
-    /// Returns `None` if the call could not be queued, or the connection has
-    /// ended.
+    /// Returns `None` if the call could not be queued, the connection has
+    /// ended, `action` is empty, or this side is the host and `action` starts
+    /// with `@` and is not `@describe`, the one reserved name that a host calls
+    /// on its visitor.
     pub fn call(&mut self, connection: u32, action: &str, payload: Option<&[u8]>) -> Option<u32> {
+        // The other side ends the connection when it receives a call with no
+        // name.
+        if action.is_empty() {
+            return None;
+        }
         let action = CString::new(action).ok()?;
         let (at, length) = payload.map_or((null(), 0), |packed| (packed.as_ptr(), packed.len()));
         // SAFETY: the core copies the action's name and the payload before it
@@ -760,17 +979,23 @@ impl Core {
         let index = unsafe {
             sys::portals_sys_call(self.raw.as_ptr(), connection, action.as_ptr(), at, length)
         };
-        (index != 0).then_some(index)
+        if index == 0 {
+            return None;
+        }
+        if let Some(known) = self.hooks().connections.get_mut(&connection) {
+            known.calls.push(index);
+        }
+        Some(index)
     }
 
     /// Ends a connection from this side.
     ///
     /// The other side receives the ended frame, and no event is reported for
     /// it.
-    pub fn leave(&mut self, connection: u32) {
+    pub fn close(&mut self, connection: u32) {
         // SAFETY: this `Core` owns the core.
-        unsafe { sys::portals_sys_leave(self.raw.as_ptr(), connection) };
-        self.hooks().visits.remove(&connection);
+        unsafe { sys::portals_sys_close(self.raw.as_ptr(), connection) };
+        self.hooks().connections.remove(&connection);
     }
 
     /// Returns every frame the core sent since the last call, each with its
@@ -808,5 +1033,75 @@ mod tests {
         };
         assert_eq!(left.to_string(), "gone: left");
         assert_eq!(Error::from(Code::Timeout).to_string(), "timeout");
+    }
+
+    /// Carries four frames each way between a host and a visitor.
+    fn carry(host: &mut Core, visitor: &mut Core) {
+        for _ in 0..4 {
+            visitor.flush();
+            for (_, frame) in visitor.sent() {
+                host.arrive(1, 501, &frame, false);
+            }
+            host.flush();
+            for (_, frame) in host.sent() {
+                visitor.arrive(1, 0, &frame, false);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_kept_of_a_connection_once_it_has_ended_whichever_way() {
+        type End = fn(&mut Core, &mut Core, u32, u32);
+        let ends: [(&str, End); 5] = [
+            ("the visitor leaves", |_, visitor, _, visit| {
+                visitor.close(visit)
+            }),
+            ("the host closes it", |host, _, connection, _| {
+                host.close(connection)
+            }),
+            ("the name is unexposed", |host, _, _, _| host.unexpose("a")),
+            ("the link ends", |host, visitor, _, _| {
+                host.link_ended(1, "");
+                visitor.link_ended(1, "");
+            }),
+            ("a reply too many", |host, visitor, connection, _| {
+                for _ in 0..2 * KEPT {
+                    host.call(connection, "large", None);
+                }
+                host.flush();
+                for (_, frame) in host.sent() {
+                    visitor.arrive(1, 0, &frame, false);
+                }
+            }),
+        ];
+        for (way, end) in ends {
+            let (mut host, mut visitor) = (Core::new().unwrap(), Core::new().unwrap());
+            let exposed = Exposed {
+                allow: Allow::Everyone,
+                ..Exposed::default()
+            };
+            assert!(host.expose("a", exposed, |_| Ok(Vec::new())));
+            let large = |_: Call| Ok(vec![0; 20_000]);
+            let visit = visitor.open_with("a", 1, large).unwrap();
+            carry(&mut host, &mut visitor);
+            let connection = *host.hooks().connections.keys().next().unwrap();
+            // Each side has a call with no reply, and the visitor keeps replies.
+            visitor.call(visit, "read", None).unwrap();
+            for _ in 0..10 {
+                host.call(connection, "large", None).unwrap();
+            }
+            host.flush();
+            for (_, frame) in host.sent() {
+                visitor.arrive(1, 0, &frame, false);
+            }
+            assert!(!visitor.hooks().kept.is_empty(), "{way}");
+            end(&mut host, &mut visitor, connection, visit);
+            carry(&mut host, &mut visitor);
+            for core in [&mut host, &mut visitor] {
+                let hooks = core.hooks();
+                assert!(hooks.connections.is_empty(), "{way}");
+                assert!(hooks.kept.is_empty() && hooks.received.is_empty(), "{way}");
+            }
+        }
     }
 }

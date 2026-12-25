@@ -1,12 +1,15 @@
-# Publishes both crates to crates.io when a version tag is pushed, and makes the GitHub release.
+# Publishes the crates to crates.io when a version tag is pushed, and makes the GitHub release.
 #
 # To release:
-#   1. Set the new version in portals-sys/Cargo.toml and in portals/Cargo.toml: the two go out together, at one
-#      version. Set it too where `portals` names `portals-sys`, and let cargo write Cargo.lock again.
+#   1. Set the new version in the Cargo.toml of every crate: they go out together, at one version. Set it too
+#      where one crate names another, and let cargo write Cargo.lock again.
 #   2. Merge it to main, and wait for CI.
 #   3. git tag -a v0.2.0 -m 0.2.0 && git push origin v0.2.0
 #
-# The tag is the version with a v before it: a tag that is not the version of both crates stops the run. The tests
+# A pre-release, such as v0.2.0-beta.1, is tagged on its release branch, once CI has passed on the pull request of
+# that branch.
+#
+# The tag is the version with a v before it: a tag that is not the version of every crate stops the run. The tests
 # run first. Then each crate that is not on crates.io at that version is published, `portals-sys` first, so a run
 # that failed halfway can be run again.
 #
@@ -38,7 +41,7 @@ jobs:
           submodules: recursive
       - run: rustup toolchain install stable --profile minimal && rustup default stable
 
-      - name: The tag is the version of both crates
+      - name: The tag is the version of every crate
         run: |
           cargo metadata --no-deps --format-version 1 |
             jq -r '.packages[] | "\(.name) \(.version)"' |
@@ -49,12 +52,16 @@ jobs:
               fi
             done
 
+      # The encryption is held to shared test vectors, which are in a repository of their own.
+      - name: Fetch the end-to-end encryption test vectors
+        run: git clone --depth 1 https://github.com/ceil-portals/e2ee-vectors.git "$RUNNER_TEMP/e2ee-vectors"
       # The packagers are held to the paradigm's cases, which are in a repository of their own.
       - name: Fetch the paradigm
-        run: git clone --depth 1 https://github.com/ceil-portals/portals-paradigm.git "$RUNNER_TEMP/portals-paradigm"
+        run: git clone --depth 1 --branch release-0.2.0 https://github.com/ceil-portals/portals-paradigm.git "$RUNNER_TEMP/portals-paradigm"
       - run: cargo test --workspace --locked
         env:
           PARADIGM: ${{ runner.temp }}/portals-paradigm
+          E2EE_VECTORS: ${{ runner.temp }}/e2ee-vectors
 
       # A token for this run alone, which the action takes back when the job ends.
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
@@ -66,7 +73,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          for crate in portals-sys portals; do
+          for crate in portals-sys portals portals-e2ee; do
             if curl --fail --silent --output /dev/null --user-agent "portals-rust release" \
               "https://crates.io/api/v1/crates/$crate/$version"; then
               echo "$crate $version is on crates.io already"
@@ -79,5 +86,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "${GITHUB_REF_NAME#v}" --generate-notes
+          # A version with a suffix, such as 0.2.0-beta.1, is marked as a pre-release.
+          set -- "$GITHUB_REF_NAME" --verify-tag --title "${GITHUB_REF_NAME#v}" --generate-notes
+          case "$GITHUB_REF_NAME" in *-*) set -- "$@" --prerelease ;; esac
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || gh release create "$@"
