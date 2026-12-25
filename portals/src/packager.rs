@@ -45,6 +45,10 @@ const TEXT_DEPTH: usize = MAX_DEPTH + 64;
 /// of the paradigm and decides nothing about the frame: it only changes its
 /// form. Both ends of a link must use the same packager.
 ///
+/// A frame of another version is unpacked as `{ v, from, to }`, where `v` has
+/// any value. The core reads only its two ids, as
+/// [`Core::arrive`](crate::Core::arrive) describes.
+///
 /// [`Cbor`] and [`Json`] are built in. A portal's packager is set with
 /// [`Portal::packager`](crate::Portal::packager), and an application that
 /// uses [`Core`](crate::Core) applies one to each frame with [`unpack_frame`]
@@ -57,7 +61,8 @@ pub trait Packager: Any {
     fn pack(&self, frame: &Value) -> Option<Vec<u8>>;
     /// Unpacks data that arrived.
     ///
-    /// Returns `None` if it is not a frame.
+    /// Returns `None` if it is not a frame. The core can respond to a frame of
+    /// another version only if this method unpacks it.
     fn unpack(&self, data: &[u8]) -> Option<Value>;
 }
 
@@ -67,7 +72,9 @@ pub trait Packager: Any {
 /// It is the default packager of a portal. The library passes its frames
 /// between a link and the core untouched, and the core drops bytes that are
 /// not a frame. Like [`Json`], it does not pack a frame with a payload nested
-/// deeper than [`MAX_DEPTH`] levels.
+/// deeper than [`MAX_DEPTH`] levels. [`unpack`](Packager::unpack) returns
+/// `None` for a frame of another version, so a custom packager that calls it
+/// drops such a frame.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cbor;
 
@@ -149,6 +156,9 @@ fn text(frame: &Value, levels: usize) -> Option<Vec<u8>> {
 /// The same applies to a frame that a custom packager unpacked, except that it
 /// can be nested at most 320 levels deep. [`Cbor`] passes any data through, and
 /// the core drops data that is not a frame.
+///
+/// A frame of another version is unpacked too, and
+/// [`Core::arrive`](crate::Core::arrive) describes what the core does with it.
 pub fn unpack_frame(packager: &dyn Packager, data: &[u8]) -> Option<Vec<u8>> {
     let any: &dyn Any = packager;
     if any.is::<Cbor>() {

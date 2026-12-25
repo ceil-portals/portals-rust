@@ -9,7 +9,8 @@
 //! name with [`Portal::open`] and calls the actions with [`Portal::call`].
 //! Each call returns a value or an [`Error`]. A visitor can also provide its
 //! own actions for the host to call back ([`Opening::action`]). This crate
-//! speaks version 1 of the portals frames.
+//! speaks version 1 of the portals frames: [`Core::arrive`] describes what
+//! happens if a frame of another version arrives.
 //!
 //! A [`Portal`] is a core on an ether. The ether carries the frames over a
 //! medium: [`StreamEther`] over a byte stream such as a pipe, a serial port
@@ -77,8 +78,8 @@ pub enum Code {
     Denied = 1,
     /// The called side has no such action.
     Unknown = 2,
-    /// The action failed, something could not be read, or there was not
-    /// enough space.
+    /// The action failed, something could not be read, there was not enough
+    /// space, or the other side uses another version of the frames.
     Failed = 3,
     /// The other side left, unexposed the name, ran out of entry numbers, or
     /// does not recognise the connection.
@@ -727,6 +728,13 @@ impl Core {
     ///
     /// The frame is bytes, as [`Cbor`] packs it: [`unpack_frame`] unpacks
     /// data that a link carries in another form.
+    ///
+    /// Of a frame of another version, the core reads only the two ids. If it
+    /// knows a connection between them, that connection ends with
+    /// [`Code::Failed`], and the other side receives the ended frame. If it
+    /// does not, no connection begins, and the core responds with the ended
+    /// frame and [`Code::Failed`] only if the frame is addressed to a name that
+    /// this side exposes.
     ///
     /// `only_responds` is true if this side can send on `link` only in the
     /// response to a frame that arrives, as a server over HTTP, and false for

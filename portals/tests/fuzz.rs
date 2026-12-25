@@ -18,7 +18,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 
 use portals::{
-    Allow, Call, Cbor, Core, Error, Event, Exposed, Json, Packager, limits, pack, unpack,
+    Allow, Call, Cbor, Code, Core, Error, Event, Exposed, Json, Packager, limits, pack, unpack,
     unpack_frame,
 };
 use serde_json::{Value, json};
@@ -78,9 +78,9 @@ fn fuzz(default: usize, test: impl Fn() -> bool) {
     assert!(both || inputs < default, "{read} of {inputs} were read");
 }
 
-/// Returns the paradigm's test cases for `part`, `frames` or `payloads`, of two
-/// kinds, such as `valid` and `invalid`.
-fn cases(part: &str, kinds: [&str; 2]) -> Vec<Value> {
+/// Returns the paradigm's test cases for `part`, `frames` or `payloads`, of
+/// these kinds, such as `valid` and `invalid`.
+fn cases<const N: usize>(part: &str, kinds: [&str; N]) -> Vec<Value> {
     let folder = std::env::var_os("PARADIGM").map_or_else(
         || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../portals-paradigm"),
         PathBuf::from,
@@ -91,12 +91,15 @@ fn cases(part: &str, kinds: [&str; 2]) -> Vec<Value> {
         panic!("{at}: {error}: the tests read the paradigm's folder from the environment variable PARADIGM")
     });
     let examples: Value = serde_json::from_str(&text).unwrap();
-    let cases = kinds.map(|kind| examples[part][kind].as_array().cloned().unwrap());
+    let cases = kinds.map(|kind| {
+        let cases = examples[part][kind].as_array().cloned();
+        cases.unwrap_or_else(|| panic!("examples.json has no {part} of the kind {kind}"))
+    });
     cases.concat()
 }
 
-/// Returns the frames of the test cases that are given as bytes: the valid
-/// ones, and the byte strings that are dropped.
+/// Returns the bytes of the test cases that have them: the valid frames, the
+/// frames of another version, and the byte strings that are dropped.
 fn frames_as_bytes() -> Vec<Vec<u8>> {
     let hex = |digits: &str| {
         (0..digits.len())
@@ -104,7 +107,7 @@ fn frames_as_bytes() -> Vec<Vec<u8>> {
             .map(|at| u8::from_str_radix(&digits[at..at + 2], 16).unwrap())
             .collect()
     };
-    cases("frames", ["valid", "dropped"])
+    cases("frames", ["valid", "another", "dropped"])
         .iter()
         .map(|case| hex(case["bytes"].as_str().unwrap()))
         .collect()
@@ -209,6 +212,8 @@ enum Kind {
     First,
     /// Any other connection frame.
     Other,
+    /// A frame of another version (rule 20).
+    AnotherVersion,
 }
 
 /// A frame's ids and its kind.
@@ -220,7 +225,8 @@ struct Frame {
 }
 
 /// Reads a frame as bytes, or returns `None` if the bytes are not a frame.
-/// Whatever comes after the first entry is not read.
+/// Whatever comes after the first entry is not read, and nothing after the ids
+/// is read in a frame of another version.
 fn read_bytes(mut data: &[u8]) -> Option<Frame> {
     let rest = &mut data;
     let (items, kind) = (number(rest, LIST)?, number(rest, UINT)?);
@@ -236,7 +242,7 @@ fn read_bytes(mut data: &[u8]) -> Option<Frame> {
         0 if first() == Some(true) => Kind::First,
         0 => Kind::Other,
         3 => Kind::Ended,
-        _ => return None,
+        _ => Kind::AnotherVersion,
     };
     (items > 2).then_some(Frame { from, to, kind })
 }
@@ -253,6 +259,7 @@ fn read_text(text: &[u8]) -> Option<Frame> {
         && entry.get("reply").is_none()
         && entry.get("error").is_none();
     let kind = match (frame.get("queue"), frame.get("error")) {
+        _ if frame.get("v").is_some() => Kind::AnotherVersion,
         (Some(_), None) if enters => Kind::First,
         (Some(_), None) => Kind::Other,
         (None, Some(_)) => Kind::Ended,
@@ -292,7 +299,9 @@ fn expose(core: &mut Core, name: &str) -> bool {
 ///
 /// A first frame to `sensor` begins a connection, and its visitor gets the
 /// reply to `@enter`. Any other connection frame gets the ended frame with
-/// `gone` (rule 11). Nothing is sent for the ended frame (rule 10), or for data
+/// `gone` (rule 11). A frame of another version gets the ended frame with
+/// `failed` if it is addressed to `sensor`, and nothing is sent for one that is
+/// not (rule 20). Nothing is sent for the ended frame (rule 10), or for data
 /// that is not a frame (rule 13). No case reports an event, because no
 /// connection opens.
 fn check_arrival(data: &[u8], frame: Option<&Frame>) {
@@ -305,20 +314,21 @@ fn check_arrival(data: &[u8], frame: Option<&Frame>) {
         .iter()
         .map(|(_, frame)| Cbor.unpack(frame).unwrap())
         .collect();
-    let Some(Frame { from, to, kind }) = frame.filter(|frame| frame.kind != Kind::Ended) else {
-        assert_eq!(sent, [] as [Value; 0], "{data:02x?}");
-        return;
-    };
-    let mut expected = json!({ "from": to, "to": from });
-    if *kind == Kind::First && to == "sensor" {
-        // The host counts from a random number.
-        let index = sent.first().map(|frame| &frame["queue"][0]["index"]);
-        expected["sync"] = json!(1);
-        expected["queue"] = json!([{ "index": index, "reply": 1 }]);
-    } else {
-        expected["error"] = json!({ "code": "gone" });
-    }
-    assert_eq!(sent, [expected], "{data:02x?}");
+    let expected = frame.and_then(|Frame { from, to, kind }| {
+        let ended = |code: &str| json!({ "from": to, "to": from, "error": { "code": code } });
+        match kind {
+            Kind::First if to == "sensor" => {
+                // The host counts from a random number.
+                let index = sent.first().map(|frame| &frame["queue"][0]["index"]);
+                let queue = json!([{ "index": index, "reply": 1 }]);
+                Some(json!({ "from": to, "to": from, "sync": 1, "queue": queue }))
+            }
+            Kind::First | Kind::Other => Some(ended("gone")),
+            Kind::AnotherVersion if to == "sensor" => Some(ended("failed")),
+            Kind::AnotherVersion | Kind::Ended => None,
+        }
+    });
+    assert_eq!(sent, Vec::from_iter(expected), "{data:02x?}");
 }
 
 #[test]
@@ -672,7 +682,9 @@ fn after_any_sequence_of_frames_the_events_are_consistent_and_a_new_visitor_gets
             (0..random(3)).for_each(|_| this.step());
             other.step();
             for frame in this.sent() {
-                assert_ne!(read_bytes(&frame), None);
+                // A core sends only frames of version 1.
+                let kind = read_bytes(&frame).map(|frame| frame.kind);
+                assert!(!matches!(kind, None | Some(Kind::AnotherVersion)));
                 let events = other.core.arrive(1, 0, &frame, false);
                 other.check(events);
             }
@@ -687,8 +699,25 @@ fn after_any_sequence_of_frames_the_events_are_consistent_and_a_new_visitor_gets
             if random(3) == 0 {
                 mutate(&mut frame, &cases);
             }
+            // The second byte of a frame is its first item. With a 4, the frame
+            // is of another version.
+            if random(16) == 0
+                && let Some(item) = frame.get_mut(1)
+            {
+                *item = 4;
+            }
             let who = [501, 502][usize::from(random(8) == 0)];
             let events = this.core.arrive(1, who, &frame, false);
+            if read_bytes(&frame).is_some_and(|frame| frame.kind == Kind::AnotherVersion) {
+                // It ends its connection with failed, and causes no other event
+                // (rule 20).
+                let as_required = match &events[..] {
+                    [] => true,
+                    [Event::Close { error, .. }] => error.code == Code::Failed,
+                    _ => false,
+                };
+                assert!(as_required, "{events:?}");
+            }
             this.check(events);
         }
         // A new visitor needs the name, and a slot.

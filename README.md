@@ -189,7 +189,7 @@ A call that does not end with a value returns an `Error`: one of the codes, and 
 | `Ok` | 0 | The call succeeded and returned its result |
 | `Denied` | 1 | The host does not allow this caller to make this call, or rejected the visitor |
 | `Unknown` | 2 | The called side has no such action |
-| `Failed` | 3 | The action failed or panicked, something could not be read, a result did not fit in a frame, or there was no free slot for another visitor |
+| `Failed` | 3 | The action failed or panicked, something could not be read, a result did not fit in a frame, there was no free slot for another visitor, or the other side uses another version of the frames |
 | `Gone` | 4 | The connection has ended: a side left, the host unexposed the name, the medium ended, or the other side does not recognise the connection |
 | `Timeout` | 5 | The caller stopped waiting |
 
@@ -214,7 +214,7 @@ let thermostat = Exposing::new("thermostat").action("heat", |payload, _visitor| 
 
 The host exposes actions under a name with `expose(Exposing)`. An action receives the payload and the `Visitor` that called: `name`, the name it entered; `who`, the sender's identity, as reported by the ether; and `connection`, its connection. `on_open` is called when a visitor's connection opens, and `on_close` when it ends, with the reason, unless this side ended it with `close` or `unexpose`. `call(visitor.connection, ...)` calls an action that the visitor provides, and `call(visitor.connection, "@describe", None)` returns the visitor's description, shown below. `close(visitor.connection)` ends its visit, and `unexpose(name)` removes the name: its visitors receive the ended frame.
 
-The visitor enters with `open(Opening)`, or with just a name. `open` blocks until the host accepts the visitor, then returns the connection. A visitor that is rejected gets the error that the host sent: `denied` if the host does not accept it, and `gone` if nothing is exposed under that name on the other side. `Opening::new(name)` also accepts these options:
+The visitor enters with `open(Opening)`, or with just a name. `open` blocks until the host accepts the visitor, then returns the connection. A visitor that is rejected gets the error that the host sent: `denied` if the host does not accept it, and `gone` if nothing is exposed under that name on the other side. If the host uses another version of the frames, the error is `failed`, and its message may be empty (see [Frames of another version](#frames-of-another-version)). `Opening::new(name)` also accepts these options:
 
 | Option | Description |
 | --- | --- |
@@ -366,7 +366,7 @@ An ether guarantees the following:
 - `who` is the same for every frame of one sender. Each side of a connection drops the frames of any other sender.
 - A link that ended is reported once. After `Over`, every `poll` returns `Over`.
 
-A link carries frames for this end only: the core responds with the ended frame to a frame of a connection it does not know. An ether whose medium can lose frames needs nothing extra for that: once a second, or at the interval that you set with `resend_interval`, the portal's timer resends whatever the other side has not acknowledged. The round-trip time of the medium must be well below that interval. Otherwise, the timer also resends what the other side has already received. This one sends each frame as one datagram on a UDP socket connected to one other socket, so a frame larger than a datagram can hold, a little under 64 KB, cannot be sent:
+A link carries frames for this end only: the core responds with the ended frame to a frame of a connection it does not know ([Frames of another version](#frames-of-another-version) describes an exception). An ether whose medium can lose frames needs nothing extra for that: once a second, or at the interval that you set with `resend_interval`, the portal's timer resends whatever the other side has not acknowledged. The round-trip time of the medium must be well below that interval. Otherwise, the timer also resends what the other side has already received. This one sends each frame as one datagram on a UDP socket connected to one other socket, so a frame larger than a datagram can hold, a little under 64 KB, cannot be sent:
 
 ```rust,no_run
 use std::net::UdpSocket;
@@ -461,6 +461,8 @@ impl Packager for Prefixed {
 
 let portal = Portal::new(StreamEther::stdio()).packager(Prefixed);
 ```
+
+For a frame of another version, your `unpack` returns `{ v, from, to }`, where `v` has any value, and the core handles it as [Frames of another version](#frames-of-another-version) describes. The packager above does this, because `Json.unpack` returns the `v` of the text. `Cbor.unpack` returns `None` for such a frame, so a packager that calls it drops the frame.
 
 If you use `Core` directly, as in [Using the core directly](#using-the-core-directly), you apply the packager of each link yourself, with two functions: `unpack_frame(packager, data)` unpacks data that arrived into the frame that `arrive` takes, or returns `None` for data that is not a frame, and `pack_frame(packager, frame)` packs a frame that `sent` returned into the form that its link carries. So one core can serve links with different packagers. This loop carries the frames of a core over standard input and output as JSON text:
 
@@ -684,6 +686,16 @@ macOS and Linux. The core gets its random bits from the operating system, throug
 ## The frames
 
 The portals core in C, compiled into the crate, complies with CEIL Portals, version 1. It reads and writes frames as CBOR, and the packager of a portal packs them into the form that its link carries, as CBOR or as JSON text: the other end of the link must pack them the same way.
+
+### Frames of another version
+
+Both sides of a connection must use version 1 of the frames. Of a frame of another version, the core reads only the two ids, the sender's and the receiver's:
+
+- If it knows a connection between them, that connection ends with `failed`, and the other side receives the ended frame. This does not apply to a frame from another sender, which is dropped (see [Access control](#access-control)).
+- If it knows no such connection, and the frame is addressed to a name that you expose, the core responds with the ended frame and `failed`. No connection opens, and the closure of `Allow::If` is not called.
+- In any other case, the core drops the frame.
+
+So a visitor that uses another version is rejected with `failed`, and `open` returns `failed` if the host uses another version.
 
 ## Licence
 

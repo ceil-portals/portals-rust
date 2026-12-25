@@ -306,7 +306,9 @@ fn id(name: &str) -> Result<(), Error> {
 /// other side has not acknowledged are resent, and how long a visitor has been
 /// quiet is counted in these intervals. When a link of the ether ends, every
 /// connection on it ends with [`Code::Gone`] and the ether's reason; when the
-/// ether closes, every connection ends with [`Code::Gone`] too.
+/// ether closes, every connection ends with [`Code::Gone`] too. A frame of
+/// another version ends its connection with [`Code::Failed`], as
+/// [`Core::arrive`] describes.
 ///
 /// The actions and the `on_` closures run inside the loop and receive plain
 /// data: nothing they receive gives access to the portal. An action that
@@ -514,6 +516,8 @@ impl<E: Ether> Portal<E> {
     /// - If the host rejects this side, the error that the host sent:
     ///   [`Code::Denied`], or [`Code::Gone`] if nothing is exposed under the
     ///   name.
+    /// - [`Code::Failed`] if the host uses another version of the frames. The
+    ///   message may be empty.
     /// - [`Code::Timeout`] if this side was not accepted within its timeout,
     ///   in which case it has left.
     /// - [`Code::Failed`], with a message that names the cause, if the name is

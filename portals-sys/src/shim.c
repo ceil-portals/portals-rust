@@ -10,7 +10,7 @@
 // frame, one decides who may call, one handles an action, and one reports an event. None of them calls into the core.
 //
 // Every link carries frames for this side only, so there is nothing to listen for: the core responds with the ended
-// frame to a frame of a connection it does not know.
+// frame to every connection frame of a connection it does not know.
 #define _DEFAULT_SOURCE // glibc and musl declare getentropy only when a feature macro such as this one is defined
 #include "portals.h"
 #include "portals_json.h"
